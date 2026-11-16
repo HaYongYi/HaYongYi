@@ -6,6 +6,8 @@ import type { NamedViewpoint } from '@/lib/viewpoints';
 
 export interface ViewpointRow {
   viewpoint: NamedViewpoint;
+  /** Eye height above ground (m) the row was computed for */
+  eyeHeight: number;
   metrics: SkylineMetrics;
   dominantName: string;
   /** Best remaining ridge view from this point, the mountains it faces, and its height limits */
@@ -22,6 +24,7 @@ interface ViewpointTableProps {
 }
 
 const COLUMNS: { label: string; unit: string; value: (r: ViewpointRow) => string }[] = [
+  { label: '눈높이', unit: 'm', value: (r) => String(r.eyeHeight) },
   { label: '건물 스카이라인', unit: '%', value: (r) => (r.metrics.buildingSkylineShare * 100).toFixed(0) },
   { label: '자연 조망 차폐', unit: '%', value: (r) => (r.metrics.naturalViewObstruction * 100).toFixed(0) },
   { label: '봉우리', unit: '개', value: (r) => String(r.metrics.peaks) },

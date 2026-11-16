@@ -12,8 +12,8 @@ import { elevationAt, type ElevationGrid } from '@/lib/elevation';
 import { floodScreening, type FloodClass } from '@/lib/flood-risk';
 import { submergedCells } from '@/lib/water-level';
 import { findEvacuationRoute, type EvacuationRoute, type Shelter } from '@/lib/evacuation';
-import { AZIMUTH_BINS, RIDGE_MIN_ANGLE, analyzeSkyline, type SkylineResult } from '@/lib/skyline';
-import { VIEW_WIDTH, bestSector, heightLimits, sectorOf, type HeightLimits, type ViewSector } from '@/lib/view-sector';
+import { AZIMUTH_BINS, EYE_HEIGHT, RIDGE_MIN_ANGLE, analyzeSkyline, type SkylineResult } from '@/lib/skyline';
+import { VIEW_WIDTH, bestSector, heightLimits, inSector, sectorOf, type HeightLimits, type ViewSector } from '@/lib/view-sector';
 import SkylinePanel from '@/components/SkylinePanel';
 import ViewpointTable, { type ViewpointRow } from '@/components/ViewpointTable';
 import { VIEWPOINTS, targetsInSector, type NamedViewpoint } from '@/lib/viewpoints';
@@ -75,6 +75,9 @@ const SECTOR_COLOR = '#7b2cbf';
 const LIMIT_SURFACE_COLOR = '#4361ee';
 /** How far (m) the cone outline and the height-limit surface are drawn from the viewpoint */
 const SECTOR_REACH = 1500;
+/** Eye-level view: near clipping plane (m) and how far ahead of the eye the orbit pivot sits (m) */
+const EYE_NEAR = 1.5;
+const EYE_PIVOT = 1;
 
 /** The skyline analysis as the scene needs it: the full result, the cone in use, and its height limits. */
 interface SkylineView {
@@ -384,6 +387,8 @@ interface CityView {
   flyToPoint: (x: number, z: number) => void;
   /** Looks along an azimuth from behind and above a ground point */
   flyAlong: (x: number, z: number, azimuth: number) => void;
+  /** Puts the camera at the eye itself, looking along the azimuth with the given upward pitch (deg) */
+  flyToEye: (x: number, z: number, eyeY: number, azimuth: number, pitch: number) => void;
 }
 
 export type ViewPreset = 'default' | 'top' | 'south' | 'north' | 'east' | 'west';
@@ -441,6 +446,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   // Direction of the cone of vision in degrees; null follows the best remaining ridge view
   const [viewAzimuth, setViewAzimuth] = useState<number | null>(null);
   const [showLimits, setShowLimits] = useState(false);
+  // Height of the eye above the ground at the viewpoint (m)
+  const [eyeHeight, setEyeHeight] = useState(EYE_HEIGHT);
   // Latest analysis, so a scene rebuild keeps its tints
   const skylineRef = useRef<SkylineView | null>(null);
   const [layers, setLayers] = useState<LayerState>(DEFAULT_LAYERS);
@@ -501,8 +508,9 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
 
   // Skyline analysis runs when the viewpoint changes; the scene is tinted from the result
   const skyline = useMemo(
-    () => (viewpoint && elevation !== undefined ? analyzeSkyline(viewpoint, buildings, elevation ?? null) : null),
-    [viewpoint, buildings, elevation],
+    () =>
+      viewpoint && elevation !== undefined ? analyzeSkyline(viewpoint, buildings, elevation ?? null, eyeHeight) : null,
+    [viewpoint, buildings, elevation, eyeHeight],
   );
   // The cone of vision: the direction the user chose, otherwise the one that keeps the most ridge
   const autoSector = useMemo(() => (skyline ? bestSector(skyline) : null), [skyline]);
@@ -533,11 +541,12 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   const viewpointRows = useMemo<ViewpointRow[]>(() => {
     if (!tableOpen || elevation === undefined) return [];
     return VIEWPOINTS.map((v) => {
-      const result = analyzeSkyline([v.x, v.z], buildings, elevation ?? null);
+      const result = analyzeSkyline([v.x, v.z], buildings, elevation ?? null, eyeHeight);
       const best = bestSector(result);
       const bestLimits = best ? heightLimits(result, buildings, elevation ?? null, best) : null;
       return {
         viewpoint: v,
+        eyeHeight,
         metrics: result.metrics,
         dominantName: nameOf(result.metrics.dominantBuildingId),
         sector: best,
@@ -547,7 +556,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tableOpen, buildings, elevation, buildingNameById]);
+  }, [tableOpen, buildings, elevation, buildingNameById, eyeHeight]);
 
   const showViewpoint = (v: NamedViewpoint) => {
     setViewpointMode(false);
@@ -623,14 +632,31 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
 
     const tween = {
       active: false,
+      /** Set when a move leaves the eye-level view, so the overview limits return on arrival */
+      restoreOverview: false,
       start: 0,
       fromPos: new THREE.Vector3(),
       fromTarget: new THREE.Vector3(),
       toPos: new THREE.Vector3(),
       toTarget: new THREE.Vector3(),
     };
+    // The overview keeps the camera above ground and well away from its pivot; the eye-level
+    // view needs the opposite, so those limits are lifted while it is on
+    const overview = { near: camera.near, minDistance: controls.minDistance, maxPolarAngle: controls.maxPolarAngle };
+    let eyeView = false;
+    let markerWanted = false;
+    const setEyeView = (on: boolean) => {
+      eyeView = on;
+      camera.near = on ? EYE_NEAR : overview.near;
+      camera.updateProjectionMatrix();
+      controls.minDistance = on ? EYE_PIVOT / 2 : overview.minDistance;
+      controls.maxPolarAngle = on ? Math.PI * 0.97 : overview.maxPolarAngle;
+      // The marker stands on the viewpoint and would fill the eye-level view
+      viewpointMarker.visible = markerWanted && !on;
+    };
     const flyTo = (preset: ViewPreset) => {
       const pose = poseFor(preset);
+      tween.restoreOverview = eyeView;
       tween.fromPos.copy(camera.position);
       tween.fromTarget.copy(controls.target);
       tween.toPos.copy(pose.position);
@@ -641,6 +667,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     // Brings the camera to a ground point, looking at it from the south-east at street scale
     const flyToPoint = (x: number, z: number) => {
       const y = elevationAt(elevation, x, z);
+      tween.restoreOverview = eyeView;
       tween.fromPos.copy(camera.position);
       tween.fromTarget.copy(controls.target);
       tween.toTarget.set(x, y, z);
@@ -653,10 +680,28 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       const y = elevationAt(elevation, x, z);
       const sx = Math.sin((azimuth * Math.PI) / 180);
       const sz = -Math.cos((azimuth * Math.PI) / 180);
+      tween.restoreOverview = eyeView;
       tween.fromPos.copy(camera.position);
       tween.fromTarget.copy(controls.target);
       tween.toTarget.set(x + sx * 600, y, z + sz * 600);
       tween.toPos.set(x - sx * 550, y + 420, z - sz * 550);
+      tween.start = performance.now();
+      tween.active = true;
+    };
+    // Camera at the eye: the pivot sits just ahead of it, so dragging turns the view in place
+    const flyToEye = (x: number, z: number, eyeY: number, azimuth: number, pitch: number) => {
+      const yaw = (azimuth * Math.PI) / 180;
+      const tilt = (pitch * Math.PI) / 180;
+      setEyeView(true);
+      tween.restoreOverview = false;
+      tween.fromPos.copy(camera.position);
+      tween.fromTarget.copy(controls.target);
+      tween.toPos.set(x, eyeY, z);
+      tween.toTarget.set(
+        x + Math.sin(yaw) * Math.cos(tilt) * EYE_PIVOT,
+        eyeY + Math.sin(tilt) * EYE_PIVOT,
+        z - Math.cos(yaw) * Math.cos(tilt) * EYE_PIVOT,
+      );
       tween.start = performance.now();
       tween.active = true;
     };
@@ -1048,13 +1093,12 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     };
     const applySkyline = (view: SkylineView | null) => {
       clearSector();
+      markerWanted = view !== null;
+      viewpointMarker.visible = markerWanted && !eyeView;
       if (view) {
         const [vx, vz] = view.result.viewpoint;
         viewpointMarker.position.set(vx, elevationAt(elevation, vx, vz) + 7, vz);
-        viewpointMarker.visible = true;
         drawSector(view);
-      } else {
-        viewpointMarker.visible = false;
       }
       for (const mesh of meshes) {
         mesh.userData.skyline = skylineTint(view, (mesh.userData.building as Building).id);
@@ -1086,6 +1130,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       flyTo,
       flyToPoint,
       flyAlong,
+      flyToEye,
     };
     applyLayers(viewRef.current, layersRef.current, categoriesRef.current);
 
@@ -1206,7 +1251,12 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
         const eased = 1 - Math.pow(1 - t, 3);
         camera.position.lerpVectors(tween.fromPos, tween.toPos, eased);
         controls.target.lerpVectors(tween.fromTarget, tween.toTarget, eased);
-        if (t >= 1) tween.active = false;
+        if (t >= 1) {
+          tween.active = false;
+          // Leaving the eye-level view: put the overview limits back once the camera has arrived
+          if (tween.restoreOverview) setEyeView(false);
+          tween.restoreOverview = false;
+        }
       }
       controls.update();
       // World north is -z. Express it in camera space to get its on-screen direction,
@@ -1349,8 +1399,18 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           showLimits={showLimits}
           onDirection={setViewAzimuth}
           onToggleLimits={setShowLimits}
-          onLook={() => {
-            if (sector) viewRef.current?.flyAlong(skyline.viewpoint[0], skyline.viewpoint[1], sector.center);
+          onEyeHeight={setEyeHeight}
+          onOverview={() => {
+            viewRef.current?.flyAlong(skyline.viewpoint[0], skyline.viewpoint[1], sector?.center ?? 0);
+          }}
+          onEyeView={() => {
+            // Tilt up to about the middle of the skyline in the cone, so sky and ground both show
+            let top = 0;
+            skyline.bins.forEach((b, i) => {
+              if (!sector || inSector(sector, i)) top = Math.max(top, b.terrain, b.building);
+            });
+            const [vx, vz] = skyline.viewpoint;
+            viewRef.current?.flyToEye(vx, vz, skyline.eyeY, sector?.center ?? 0, Math.min(top / 2, 30));
           }}
           buildingName={nameOf}
           onClose={() => {

@@ -364,7 +364,54 @@ body {
   font-size: 0.75rem;
 }
 
-.skyline-panel header button {
+.skyline-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.skyline-actions button,
+.skyline-eye button {
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.skyline-eye {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 0.78rem;
+}
+
+.skyline-eye input {
+  width: 68px;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.skyline-eye button.active {
+  background: #7b2cbf;
+  border-color: #7b2cbf;
+  color: #fff;
+}
+
+.skyline-eye-hint {
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.skyline-panel header button.skyline-close {
   border: 0;
   background: transparent;
   color: var(--muted);

@@ -10,7 +10,7 @@ import type { Building } from './types';
  */
 
 export const AZIMUTH_BINS = 360;
-/** Eye height above ground (m), a standing pedestrian. */
+/** Default eye height above ground (m), a standing pedestrian. */
 export const EYE_HEIGHT = 1.6;
 /** Buildings farther than this (m) are left out of the silhouette. */
 export const BUILDING_RANGE = 4000;
@@ -58,6 +58,8 @@ export interface SkylineMetrics {
 
 export interface SkylineResult {
   viewpoint: [number, number];
+  /** Eye height above the ground at the viewpoint (m), and the resulting eye elevation */
+  eyeHeight: number;
   eyeY: number;
   bins: SkylineBin[];
   metrics: SkylineMetrics;
@@ -201,9 +203,10 @@ export function analyzeSkyline(
   viewpoint: [number, number],
   buildings: Building[],
   grid: ElevationGrid | null,
+  eyeHeight = EYE_HEIGHT,
 ): SkylineResult {
   const [vx, vz] = viewpoint;
-  const eyeY = elevationAt(grid, vx, vz) + EYE_HEIGHT;
+  const eyeY = elevationAt(grid, vx, vz) + eyeHeight;
 
   const terrain = terrainProfile(grid, vx, vz, eyeY);
   const { angles, ids } = buildingProfile(buildings, grid, vx, vz, eyeY);
@@ -286,5 +289,5 @@ export function analyzeSkyline(
     intrudingCount: intrudingIds.size,
   };
 
-  return { viewpoint, eyeY, bins, metrics, visibleIds, intrudingIds };
+  return { viewpoint, eyeHeight, eyeY, bins, metrics, visibleIds, intrudingIds };
 }
