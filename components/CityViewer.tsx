@@ -12,10 +12,11 @@ import { elevationAt, type ElevationGrid } from '@/lib/elevation';
 import { floodScreening, type FloodClass } from '@/lib/flood-risk';
 import { submergedCells } from '@/lib/water-level';
 import { findEvacuationRoute, type EvacuationRoute, type Shelter } from '@/lib/evacuation';
-import { analyzeSkyline, type SkylineResult } from '@/lib/skyline';
+import { AZIMUTH_BINS, RIDGE_MIN_ANGLE, analyzeSkyline, type SkylineResult } from '@/lib/skyline';
+import { VIEW_WIDTH, bestSector, heightLimits, sectorOf, type HeightLimits, type ViewSector } from '@/lib/view-sector';
 import SkylinePanel from '@/components/SkylinePanel';
 import ViewpointTable, { type ViewpointRow } from '@/components/ViewpointTable';
-import { VIEWPOINTS, type NamedViewpoint } from '@/lib/viewpoints';
+import { VIEWPOINTS, targetsInSector, type NamedViewpoint } from '@/lib/viewpoints';
 import { lonLatToMeters } from '@/lib/geo';
 
 interface CityViewerProps {
@@ -68,11 +69,26 @@ const SELECTED_EMISSIVE = '#ff7a3d';
 /** Skyline analysis tints: buildings crossing the terrain line, and buildings on the silhouette */
 const INTRUDE_EMISSIVE = '#d7301f';
 const VISIBLE_EMISSIVE = '#ffb703';
+/** Height-limit view: buildings inside the cone that stay below the sight line to the ridge */
+const WITHIN_EMISSIVE = '#2a9d8f';
+const SECTOR_COLOR = '#7b2cbf';
+const LIMIT_SURFACE_COLOR = '#4361ee';
+/** How far (m) the cone outline and the height-limit surface are drawn from the viewpoint */
+const SECTOR_REACH = 1500;
+
+/** The skyline analysis as the scene needs it: the full result, the cone in use, and its height limits. */
+interface SkylineView {
+  result: SkylineResult;
+  sector: ViewSector | null;
+  limits: HeightLimits | null;
+}
 /** Pointer travel (px) above which a press is treated as a camera drag, not a click. */
 const CLICK_TOLERANCE = 4;
 
 type Bounds = { minX: number; maxX: number; minZ: number; maxZ: number };
 type BuildingMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
+/** How the skyline analysis tints a building; in the height-limit view 'intrude' means over the limit */
+type SkylineTint = 'intrude' | 'visible' | 'within' | null;
 
 /**
  * Solid with its base at y = 0 and its top at y = `height`. Uses the real footprint
@@ -362,10 +378,12 @@ interface CityView {
   setWaterLevel: (level: number) => void;
   shelterGroup: THREE.Group;
   setRoute: (path: [number, number][] | null) => void;
-  /** Tints silhouette buildings (visible) and ridge-crossing buildings (intruding) */
-  applySkyline: (result: SkylineResult | null) => void;
+  /** Tints silhouette and ridge-crossing buildings, draws the cone of vision and its height limits */
+  applySkyline: (view: SkylineView | null) => void;
   flyTo: (preset: ViewPreset) => void;
   flyToPoint: (x: number, z: number) => void;
+  /** Looks along an azimuth from behind and above a ground point */
+  flyAlong: (x: number, z: number, azimuth: number) => void;
 }
 
 export type ViewPreset = 'default' | 'top' | 'south' | 'north' | 'east' | 'west';
@@ -420,8 +438,11 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   const [viewpointMode, setViewpointMode] = useState(false);
   const viewpointModeRef = useRef(false);
   const [viewpoint, setViewpoint] = useState<[number, number] | null>(null);
+  // Direction of the cone of vision in degrees; null follows the best remaining ridge view
+  const [viewAzimuth, setViewAzimuth] = useState<number | null>(null);
+  const [showLimits, setShowLimits] = useState(false);
   // Latest analysis, so a scene rebuild keeps its tints
-  const skylineRef = useRef<SkylineResult | null>(null);
+  const skylineRef = useRef<SkylineView | null>(null);
   const [layers, setLayers] = useState<LayerState>(DEFAULT_LAYERS);
   const [categories, setCategories] = useState<CategoryState>(DEFAULT_CATEGORIES);
   const categoriesRef = useRef<CategoryState>(DEFAULT_CATEGORIES);
@@ -483,10 +504,24 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     () => (viewpoint && elevation !== undefined ? analyzeSkyline(viewpoint, buildings, elevation ?? null) : null),
     [viewpoint, buildings, elevation],
   );
+  // The cone of vision: the direction the user chose, otherwise the one that keeps the most ridge
+  const autoSector = useMemo(() => (skyline ? bestSector(skyline) : null), [skyline]);
+  const sector = useMemo(() => {
+    if (!skyline) return null;
+    return viewAzimuth === null ? autoSector : sectorOf(skyline, viewAzimuth, VIEW_WIDTH);
+  }, [skyline, viewAzimuth, autoSector]);
+  const limits = useMemo(
+    () => (skyline && sector && showLimits ? heightLimits(skyline, buildings, elevation ?? null, sector) : null),
+    [skyline, sector, showLimits, buildings, elevation],
+  );
   useEffect(() => {
-    skylineRef.current = skyline;
-    viewRef.current?.applySkyline(skyline);
-  }, [skyline]);
+    skylineRef.current = skyline ? { result: skyline, sector, limits } : null;
+    viewRef.current?.applySkyline(skylineRef.current);
+  }, [skyline, sector, limits]);
+  // A new viewpoint starts from its own best direction again
+  useEffect(() => {
+    setViewAzimuth(null);
+  }, [viewpoint]);
   useEffect(() => {
     viewpointModeRef.current = viewpointMode;
   }, [viewpointMode]);
@@ -498,8 +533,18 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   const viewpointRows = useMemo<ViewpointRow[]>(() => {
     if (!tableOpen || elevation === undefined) return [];
     return VIEWPOINTS.map((v) => {
-      const { metrics } = analyzeSkyline([v.x, v.z], buildings, elevation ?? null);
-      return { viewpoint: v, metrics, dominantName: nameOf(metrics.dominantBuildingId) };
+      const result = analyzeSkyline([v.x, v.z], buildings, elevation ?? null);
+      const best = bestSector(result);
+      const bestLimits = best ? heightLimits(result, buildings, elevation ?? null, best) : null;
+      return {
+        viewpoint: v,
+        metrics: result.metrics,
+        dominantName: nameOf(result.metrics.dominantBuildingId),
+        sector: best,
+        targets: best ? targetsInSector([v.x, v.z], best) : [],
+        limits: bestLimits,
+        maxExcessName: nameOf(bestLimits?.maxExcessId ?? null),
+      };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tableOpen, buildings, elevation, buildingNameById]);
@@ -600,6 +645,18 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       tween.fromTarget.copy(controls.target);
       tween.toTarget.set(x, y, z);
       tween.toPos.set(x + 350, y + 260, z + 450);
+      tween.start = performance.now();
+      tween.active = true;
+    };
+    // Stands behind and above a ground point and looks along the azimuth, so the cone lies ahead
+    const flyAlong = (x: number, z: number, azimuth: number) => {
+      const y = elevationAt(elevation, x, z);
+      const sx = Math.sin((azimuth * Math.PI) / 180);
+      const sz = -Math.cos((azimuth * Math.PI) / 180);
+      tween.fromPos.copy(camera.position);
+      tween.fromTarget.copy(controls.target);
+      tween.toTarget.set(x + sx * 600, y, z + sz * 600);
+      tween.toPos.set(x - sx * 550, y + 420, z - sz * 550);
       tween.start = performance.now();
       tween.active = true;
     };
@@ -925,17 +982,82 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     );
     viewpointMarker.visible = false;
     scene.add(viewpointMarker);
-    const applySkyline = (result: SkylineResult | null) => {
-      if (result) {
-        const [vx, vz] = result.viewpoint;
+    // Outline of the cone of vision on the ground, and the sight-line surface up to the ridge
+    const sectorGroup = new THREE.Group();
+    scene.add(sectorGroup);
+    const sectorMaterial = new THREE.LineBasicMaterial({ color: SECTOR_COLOR, depthTest: false });
+    const limitMaterial = new THREE.MeshBasicMaterial({
+      color: LIMIT_SURFACE_COLOR,
+      transparent: true,
+      opacity: 0.28,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const clearSector = () => {
+      for (const child of sectorGroup.children) (child as THREE.Mesh | THREE.Line).geometry.dispose();
+      sectorGroup.clear();
+    };
+    const drawSector = ({ result, sector, limits }: SkylineView) => {
+      if (!sector) return;
+      const [vx, vz] = result.viewpoint;
+      const binWidth = (2 * Math.PI) / AZIMUTH_BINS;
+      const at = (azimuth: number, distance: number): [number, number] => [
+        vx + Math.sin(azimuth) * distance,
+        vz - Math.cos(azimuth) * distance,
+      ];
+      const draped = (x: number, z: number) => new THREE.Vector3(x, elevationAt(elevation, x, z) + 3, z);
+      // Two edges and the far arc, following the ground
+      const outline: THREE.Vector3[] = [];
+      const startAz = sector.firstBin * binWidth;
+      const endAz = startAz + sector.binCount * binWidth;
+      for (let d = SECTOR_REACH; d >= 0; d -= 50) outline.push(draped(...at(startAz, d)));
+      for (let d = 50; d <= SECTOR_REACH; d += 50) outline.push(draped(...at(endAz, d)));
+      for (let k = sector.binCount; k >= 0; k--) outline.push(draped(...at(startAz + k * binWidth, SECTOR_REACH)));
+      const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(outline), sectorMaterial);
+      line.renderOrder = 10;
+      sectorGroup.add(line);
+
+      if (!limits) return;
+      // One sloping strip per direction with a ridge: its height at any distance is the
+      // tallest a building there may be without rising above that ridge
+      const positions: number[] = [];
+      for (let k = 0; k < sector.binCount; k++) {
+        const i = (sector.firstBin + k) % AZIMUTH_BINS;
+        const ridge = result.bins[i].terrain;
+        if (ridge < RIDGE_MIN_ANGLE) continue;
+        const rise = Math.tan((ridge * Math.PI) / 180) * SECTOR_REACH;
+        const [ax, az] = at(i * binWidth, SECTOR_REACH);
+        const [bx, bz] = at((i + 1) * binWidth, SECTOR_REACH);
+        positions.push(vx, result.eyeY, vz, ax, result.eyeY + rise, az, bx, result.eyeY + rise, bz);
+      }
+      if (positions.length === 0) return;
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      const surface = new THREE.Mesh(geometry, limitMaterial);
+      surface.renderOrder = 9;
+      sectorGroup.add(surface);
+    };
+    const skylineTint = (view: SkylineView | null, id: string): SkylineTint => {
+      if (!view) return null;
+      if (view.limits) {
+        // Height-limit view: only buildings in the cone that stand before a ridge are tinted
+        const limit = view.limits.limits.get(id);
+        return !limit ? null : limit.excess > 0 ? 'intrude' : 'within';
+      }
+      return view.result.intrudingIds.has(id) ? 'intrude' : view.result.visibleIds.has(id) ? 'visible' : null;
+    };
+    const applySkyline = (view: SkylineView | null) => {
+      clearSector();
+      if (view) {
+        const [vx, vz] = view.result.viewpoint;
         viewpointMarker.position.set(vx, elevationAt(elevation, vx, vz) + 7, vz);
         viewpointMarker.visible = true;
+        drawSector(view);
       } else {
         viewpointMarker.visible = false;
       }
       for (const mesh of meshes) {
-        const id = (mesh.userData.building as Building).id;
-        mesh.userData.skyline = !result ? null : result.intrudingIds.has(id) ? 'intrude' : result.visibleIds.has(id) ? 'visible' : null;
+        mesh.userData.skyline = skylineTint(view, (mesh.userData.building as Building).id);
         refresh(mesh);
       }
     };
@@ -963,6 +1085,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       buildFlood,
       flyTo,
       flyToPoint,
+      flyAlong,
     };
     applyLayers(viewRef.current, layersRef.current, categoriesRef.current);
 
@@ -974,7 +1097,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
 
     function refresh(mesh: BuildingMesh) {
       const material = mesh.material;
-      const skyline = mesh.userData.skyline as 'intrude' | 'visible' | null | undefined;
+      const skyline = mesh.userData.skyline as SkylineTint | undefined;
       if (mesh === picked) {
         material.emissive.set(SELECTED_EMISSIVE);
         material.emissiveIntensity = 0.45;
@@ -984,6 +1107,9 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       } else if (skyline === 'intrude') {
         material.emissive.set(INTRUDE_EMISSIVE);
         material.emissiveIntensity = 0.6;
+      } else if (skyline === 'within') {
+        material.emissive.set(WITHIN_EMISSIVE);
+        material.emissiveIntensity = 0.45;
       } else if (skyline === 'visible') {
         material.emissive.set(VISIBLE_EMISSIVE);
         material.emissiveIntensity = 0.25;
@@ -1131,6 +1257,9 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       markerMaterial.dispose();
       viewpointMarker.geometry.dispose();
       (viewpointMarker.material as THREE.Material).dispose();
+      clearSector();
+      sectorMaterial.dispose();
+      limitMaterial.dispose();
       routeGeometry?.dispose();
       routeMaterial.dispose();
       for (const geometry of basementGeometries) geometry.dispose();
@@ -1213,6 +1342,16 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       {skyline && (
         <SkylinePanel
           result={skyline}
+          sector={sector}
+          autoDirection={viewAzimuth === null}
+          targets={sector ? targetsInSector(skyline.viewpoint, sector) : []}
+          limits={limits}
+          showLimits={showLimits}
+          onDirection={setViewAzimuth}
+          onToggleLimits={setShowLimits}
+          onLook={() => {
+            if (sector) viewRef.current?.flyAlong(skyline.viewpoint[0], skyline.viewpoint[1], sector.center);
+          }}
           buildingName={nameOf}
           onClose={() => {
             setViewpoint(null);

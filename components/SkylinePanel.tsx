@@ -1,9 +1,22 @@
 'use client';
 
 import { AZIMUTH_BINS, type SkylineResult } from '@/lib/skyline';
+import { compassName, type HeightLimits, type ViewSector } from '@/lib/view-sector';
 
 interface SkylinePanelProps {
   result: SkylineResult;
+  /** Cone of vision the directional measures refer to; null when no ridge is in sight */
+  sector: ViewSector | null;
+  /** True while the cone follows the best remaining ridge view rather than a chosen azimuth */
+  autoDirection: boolean;
+  /** Mountains the cone looks towards */
+  targets: string[];
+  /** Height limits of the buildings in the cone, when that view is on */
+  limits: HeightLimits | null;
+  showLimits: boolean;
+  onDirection: (azimuth: number | null) => void;
+  onToggleLimits: (on: boolean) => void;
+  onLook: () => void;
   buildingName: (id: string | null) => string;
   onClose: () => void;
 }
@@ -16,7 +29,19 @@ const PAD_TOP = 8;
 const MIN_TOP_ANGLE = 20;
 
 /** Unrolled 360° silhouette: terrain in green, buildings in gray, intrusions in red. */
-export default function SkylinePanel({ result, buildingName, onClose }: SkylinePanelProps) {
+export default function SkylinePanel({
+  result,
+  sector,
+  autoDirection,
+  targets,
+  limits,
+  showLimits,
+  onDirection,
+  onToggleLimits,
+  onLook,
+  buildingName,
+  onClose,
+}: SkylinePanelProps) {
   const { bins, metrics } = result;
   const plotW = WIDTH - PAD_LEFT - 4;
   const plotH = HEIGHT - PAD_TOP - PAD_BOTTOM;
@@ -45,6 +70,14 @@ export default function SkylinePanel({ result, buildingName, onClose }: SkylineP
 
   const pct = (v: number) => `${(v * 100).toFixed(0)}%`;
 
+  // The cone of vision as one or two bands on the unrolled view (two when it wraps past north)
+  const sectorBands: [number, number][] = [];
+  if (sector) {
+    const end = sector.firstBin + sector.binCount;
+    if (end <= AZIMUTH_BINS) sectorBands.push([sector.firstBin, end]);
+    else sectorBands.push([sector.firstBin, AZIMUTH_BINS], [0, end - AZIMUTH_BINS]);
+  }
+
   return (
     <section className="skyline-panel" aria-label="스카이라인 분석">
       <header>
@@ -57,6 +90,9 @@ export default function SkylinePanel({ result, buildingName, onClose }: SkylineP
         </button>
       </header>
       <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} className="skyline-svg" role="img" aria-label="360도 실루엣">
+        {sectorBands.map(([from, to]) => (
+          <rect key={from} x={x(from)} y={PAD_TOP} width={x(to) - x(from)} height={plotH} className="skyline-sector" />
+        ))}
         <polygon points={polygon((i) => bins[i].terrain)} className="skyline-terrain" />
         <polygon points={polygon((i) => bins[i].building)} className="skyline-buildings" />
         {intrusionSegments.map((points, i) => (
@@ -101,6 +137,69 @@ export default function SkylinePanel({ result, buildingName, onClose }: SkylineP
           {metrics.visibleCount.toLocaleString()} / {metrics.intrudingCount.toLocaleString()}
         </dd>
       </dl>
+      {sector ? (
+        <div className="skyline-view">
+          <div className="skyline-view-head">
+            <h3>조망 방향 (시야 {sector.width}°)</h3>
+            <input
+              type="range"
+              min={0}
+              max={359}
+              step={1}
+              value={Math.round(sector.center) % 360}
+              onChange={(e) => onDirection(Number(e.target.value))}
+              aria-label="조망 방향 방위각"
+            />
+            <button type="button" className={autoDirection ? 'active' : undefined} onClick={() => onDirection(null)}>
+              최적 방향
+            </button>
+            <button type="button" onClick={onLook}>
+              이 방향으로 보기
+            </button>
+          </div>
+          <dl className="skyline-metrics">
+            <dt>방향</dt>
+            <dd>
+              {sector.center.toFixed(0)}° ({compassName(sector.center)}){autoDirection ? ' · 자동' : ''}
+            </dd>
+            <dt>조망 대상</dt>
+            <dd>{targets.length > 0 ? targets.join(' · ') : '-'}</dd>
+            <dt>능선 가시율</dt>
+            <dd>
+              {sector.ridgeBins > 0
+                ? `${pct(sector.preservation)} (${sector.visibleRidgeBins}° / ${sector.ridgeBins}°)`
+                : '능선 없음'}
+            </dd>
+            <dt>능선 평균 앙각</dt>
+            <dd>{sector.ridgeBins > 0 ? `${sector.ridgeAngle.toFixed(1)}°` : '-'}</dd>
+          </dl>
+          <label className="skyline-limit-toggle">
+            <input type="checkbox" checked={showLimits} onChange={(e) => onToggleLimits(e.target.checked)} />
+            높이 한계 보기 — 이 방향의 능선을 가리지 않는 최대 높이
+          </label>
+          {limits && (
+            <dl className="skyline-metrics">
+              <dt>시야 내 건물</dt>
+              <dd>{limits.limits.size.toLocaleString()}동</dd>
+              <dt>한계 초과</dt>
+              <dd>{limits.over.toLocaleString()}동</dd>
+              <dt>최대 초과</dt>
+              <dd>
+                {limits.maxExcessId
+                  ? `${limits.maxExcess.toFixed(0)} m (${buildingName(limits.maxExcessId)})`
+                  : '없음'}
+              </dd>
+              <dt>표시</dt>
+              <dd>
+                <span className="skyline-key over" /> 초과 <span className="skyline-key within" /> 한계 이내{' '}
+                <span className="skyline-key surface" /> 한계면
+              </dd>
+            </dl>
+          )}
+        </div>
+      ) : (
+        <p className="skyline-view-empty">이 시점에서는 보이는 능선이 없어 조망 방향을 정할 수 없습니다.</p>
+      )}
     </section>
   );
 }

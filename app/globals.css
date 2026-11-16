@@ -430,6 +430,95 @@ body {
   }
 }
 
+.skyline-sector {
+  fill: #7b2cbf;
+  fill-opacity: 0.12;
+  stroke: #7b2cbf;
+  stroke-opacity: 0.5;
+}
+
+.skyline-view {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.skyline-view-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.skyline-view-head h3 {
+  margin: 0;
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+
+.skyline-view-head input[type='range'] {
+  flex: 1;
+  min-width: 120px;
+  accent-color: #7b2cbf;
+}
+
+.skyline-view-head button {
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.skyline-view-head button.active {
+  background: #7b2cbf;
+  border-color: #7b2cbf;
+  color: #fff;
+}
+
+.skyline-limit-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.skyline-key {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin: 0 2px 0 6px;
+  border-radius: 2px;
+  vertical-align: -1px;
+}
+
+.skyline-key:first-child {
+  margin-left: 0;
+}
+
+.skyline-key.over {
+  background: #d7301f;
+}
+
+.skyline-key.within {
+  background: #2a9d8f;
+}
+
+.skyline-key.surface {
+  background: #4361ee;
+  opacity: 0.45;
+}
+
+.skyline-view-empty {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
 .analysis-tools {
   top: 50px;
 }

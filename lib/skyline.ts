@@ -18,7 +18,7 @@ export const BUILDING_RANGE = 4000;
 export const TERRAIN_RANGE = 12000;
 const TERRAIN_STEP = 45;
 /** A terrain line steeper than this (deg) counts as a visible natural ridge. */
-const RIDGE_MIN_ANGLE = 1;
+export const RIDGE_MIN_ANGLE = 1;
 /** Intrusion runs no wider than this (deg) count as solitary, wider ones as clustered. */
 const SOLITARY_MAX_WIDTH = 3;
 /** Minimum prominence (deg) for a bump in the silhouette to count as a peak. */
@@ -68,12 +68,12 @@ export interface SkylineResult {
 const DEG = 180 / Math.PI;
 
 /** Azimuth in degrees clockwise from north. The city frame has x east and z south. */
-function azimuthOf(dx: number, dz: number): number {
+export function azimuthOf(dx: number, dz: number): number {
   const a = Math.atan2(dx, -dz) * DEG;
   return a < 0 ? a + 360 : a;
 }
 
-function binOf(azimuth: number): number {
+export function binOf(azimuth: number): number {
   return ((Math.floor((azimuth / 360) * AZIMUTH_BINS) % AZIMUTH_BINS) + AZIMUTH_BINS) % AZIMUTH_BINS;
 }
 
@@ -104,6 +104,57 @@ function terrainProfile(grid: ElevationGrid | null, vx: number, vz: number, eyeY
   return profile;
 }
 
+/** Where a building sits in the 360° view: distance to its nearest point and the bins it covers. */
+export interface FootprintSpan {
+  /** Distance (m) from the viewpoint to the nearest point of the footprint box */
+  nearest: number;
+  /** First azimuth bin covered, and how many further bins follow it (wrapping at north) */
+  first: number;
+  count: number;
+}
+
+/**
+ * Azimuth span of a building's footprint box seen from the viewpoint. Null when the
+ * building is underground, out of range, or the viewpoint stands on it.
+ */
+export function footprintSpan(b: Building, vx: number, vz: number): FootprintSpan | null {
+  if (b.underground) return null;
+  const dx = b.x - vx;
+  const dz = b.z - vz;
+  if (Math.hypot(dx, dz) > BUILDING_RANGE) return null;
+
+  const halfW = b.width / 2;
+  const halfD = b.depth / 2;
+  // Nearest point of the footprint box to the viewpoint
+  const nx = Math.min(Math.max(vx, b.x - halfW), b.x + halfW);
+  const nz = Math.min(Math.max(vz, b.z - halfD), b.z + halfD);
+  const nearest = Math.hypot(nx - vx, nz - vz);
+  if (nearest < 1) return null; // standing inside or on the building
+
+  // Azimuth span of the four corners, handling wrap-around at north
+  const corners = [
+    azimuthOf(b.x - halfW - vx, b.z - halfD - vz),
+    azimuthOf(b.x + halfW - vx, b.z - halfD - vz),
+    azimuthOf(b.x - halfW - vx, b.z + halfD - vz),
+    azimuthOf(b.x + halfW - vx, b.z + halfD - vz),
+  ];
+  const center = azimuthOf(dx, dz);
+  let minOffset = 0;
+  let maxOffset = 0;
+  for (const c of corners) {
+    let offset = c - center;
+    if (offset > 180) offset -= 360;
+    if (offset < -180) offset += 360;
+    if (offset < minOffset) minOffset = offset;
+    if (offset > maxOffset) maxOffset = offset;
+  }
+  return {
+    nearest,
+    first: binOf(center + minOffset),
+    count: Math.max(1, Math.round(((maxOffset - minOffset) / 360) * AZIMUTH_BINS)),
+  };
+}
+
 /**
  * Fills the building silhouette: for each building in range, the azimuth span of its
  * footprint box and the elevation angle of its top at the nearest point of the box.
@@ -119,45 +170,13 @@ function buildingProfile(
   const ids = new Array<string | null>(AZIMUTH_BINS).fill(null);
 
   for (const b of buildings) {
-    if (b.underground) continue;
-    const dx = b.x - vx;
-    const dz = b.z - vz;
-    const centerDistance = Math.hypot(dx, dz);
-    if (centerDistance > BUILDING_RANGE) continue;
-
-    const halfW = b.width / 2;
-    const halfD = b.depth / 2;
-    // Nearest point of the footprint box to the viewpoint
-    const nx = Math.min(Math.max(vx, b.x - halfW), b.x + halfW);
-    const nz = Math.min(Math.max(vz, b.z - halfD), b.z + halfD);
-    const nearest = Math.hypot(nx - vx, nz - vz);
-    if (nearest < 1) continue; // standing inside or on the building
-
+    const span = footprintSpan(b, vx, vz);
+    if (!span) continue;
     const top = elevationAt(grid, b.x, b.z) + b.height;
-    const angle = Math.atan2(top - eyeY, nearest) * DEG;
+    const angle = Math.atan2(top - eyeY, span.nearest) * DEG;
     if (angle <= 0) continue;
-
-    // Azimuth span of the four corners, handling wrap-around at north
-    const corners = [
-      azimuthOf(b.x - halfW - vx, b.z - halfD - vz),
-      azimuthOf(b.x + halfW - vx, b.z - halfD - vz),
-      azimuthOf(b.x - halfW - vx, b.z + halfD - vz),
-      azimuthOf(b.x + halfW - vx, b.z + halfD - vz),
-    ];
-    const center = azimuthOf(dx, dz);
-    let minOffset = 0;
-    let maxOffset = 0;
-    for (const c of corners) {
-      let offset = c - center;
-      if (offset > 180) offset -= 360;
-      if (offset < -180) offset += 360;
-      if (offset < minOffset) minOffset = offset;
-      if (offset > maxOffset) maxOffset = offset;
-    }
-    const first = binOf(center + minOffset);
-    const count = Math.max(1, Math.round(((maxOffset - minOffset) / 360) * AZIMUTH_BINS));
-    for (let k = 0; k <= count; k++) {
-      const i = (first + k) % AZIMUTH_BINS;
+    for (let k = 0; k <= span.count; k++) {
+      const i = (span.first + k) % AZIMUTH_BINS;
       if (angle > angles[i]) {
         angles[i] = angle;
         ids[i] = b.id;

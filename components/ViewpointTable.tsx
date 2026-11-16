@@ -1,12 +1,18 @@
 'use client';
 
 import type { SkylineMetrics } from '@/lib/skyline';
+import { compassName, type HeightLimits, type ViewSector } from '@/lib/view-sector';
 import type { NamedViewpoint } from '@/lib/viewpoints';
 
 export interface ViewpointRow {
   viewpoint: NamedViewpoint;
   metrics: SkylineMetrics;
   dominantName: string;
+  /** Best remaining ridge view from this point, the mountains it faces, and its height limits */
+  sector: ViewSector | null;
+  targets: string[];
+  limits: HeightLimits | null;
+  maxExcessName: string;
 }
 
 interface ViewpointTableProps {
@@ -27,6 +33,16 @@ const COLUMNS: { label: string; unit: string; value: (r: ViewpointRow) => string
   { label: '단독/군집', unit: '', value: (r) => `${r.metrics.solitaryRuns}/${r.metrics.clusteredRuns}` },
   { label: '가시 건물', unit: '동', value: (r) => String(r.metrics.visibleCount) },
   { label: '돌파 건물', unit: '동', value: (r) => String(r.metrics.intrudingCount) },
+  {
+    label: '최적 조망 방향',
+    unit: '°',
+    value: (r) => (r.sector ? `${r.sector.center.toFixed(0)} ${compassName(r.sector.center)}` : '-'),
+  },
+  { label: '조망 대상', unit: '', value: (r) => (r.targets.length > 0 ? r.targets.join('·') : '-') },
+  { label: '방향 내 능선 가시율', unit: '%', value: (r) => (r.sector ? (r.sector.preservation * 100).toFixed(0) : '-') },
+  { label: '한계 초과 건물', unit: '동', value: (r) => (r.limits ? String(r.limits.over) : '-') },
+  { label: '최대 초과', unit: 'm', value: (r) => (r.limits?.maxExcessId ? r.limits.maxExcess.toFixed(0) : '-') },
+  { label: '최대 초과 건물', unit: '', value: (r) => (r.limits?.maxExcessId ? r.maxExcessName : '-') },
 ];
 
 function toCsv(rows: ViewpointRow[]): string {
