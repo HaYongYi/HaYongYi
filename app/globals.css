@@ -923,3 +923,14 @@ body {
   height: auto;
   max-height: 100%;
 }
+
+.view-grid-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.view-grid-check input {
+  padding: 0;
+}

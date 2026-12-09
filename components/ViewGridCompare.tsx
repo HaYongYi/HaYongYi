@@ -2,7 +2,7 @@
 
 import { useMemo, useRef } from 'react';
 import type { Road } from '@/lib/types';
-import { VIEW_INDICATORS, cellValue, type GridBounds, type ViewCell, type ViewIndicator, type ViewRanking } from '@/lib/view-grid';
+import { VIEW_INDICATORS, cellValue, type GridBounds, type ViewCell, type ViewRanking } from '@/lib/view-grid';
 import { compassName } from '@/lib/view-sector';
 import { VIEWPOINTS } from '@/lib/viewpoints';
 import {
@@ -12,12 +12,13 @@ import {
   VIEW_WORST_COLOR,
   rampColor,
   type ViewGridResult,
+  type ViewRankings,
 } from '@/components/ViewGridPanel';
 
 interface ViewGridCompareProps {
   result: ViewGridResult;
   /** One ranking per indicator, all over the same cells */
-  rankings: Record<ViewIndicator, ViewRanking>;
+  rankings: ViewRankings;
   bounds: GridBounds;
   roads: Road[];
   /** Edge margin (m) left out of the rankings */
@@ -37,6 +38,8 @@ const FONT = "'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', sans-serif
 const INK = '#1f2933';
 const MUTED = '#5d6b7a';
 const EXPORT_SCALE = 2;
+const LABEL_SIZE = 11;
+const BADGE_RADIUS = 10;
 
 /** The three indicators side by side: a map, its scale, and the best and worst places of each. */
 export default function ViewGridCompare({ result, rankings, bounds, roads, margin, onPick, onClose }: ViewGridCompareProps) {
@@ -67,6 +70,38 @@ export default function ViewGridCompare({ result, rankings, bounds, roads, margi
     (v) => v.x > bounds.minX && v.x < bounds.maxX && v.z > bounds.minZ && v.z < bounds.maxZ,
   );
   const side = plan.cellSize * scale;
+
+  // Place names go where they cover neither a numbered badge nor each other: right of the
+  // dot first, then left, above, below
+  const placeLabels = (ranking: ViewRanking) => {
+    const badges = [...ranking.best, ...ranking.worst]
+      .filter((cell) => cell.point)
+      .map((cell) => [px((cell.point as [number, number])[0]), pz((cell.point as [number, number])[1])]);
+    const taken: { x: number; y: number; w: number; h: number }[] = [];
+    return landmarks.map((v) => {
+      const cx = px(v.x);
+      const cy = pz(v.z);
+      const w = v.name.length * LABEL_SIZE + 4;
+      const h = LABEL_SIZE + 3;
+      const options: { x: number; y: number; tx: number; ty: number; anchor: 'start' | 'end' | 'middle' }[] = [
+        { x: cx + 6, y: cy - h / 2, tx: cx + 7, ty: cy + 4, anchor: 'start' },
+        { x: cx - 6 - w, y: cy - h / 2, tx: cx - 7, ty: cy + 4, anchor: 'end' },
+        { x: cx - w / 2, y: cy - 6 - h, tx: cx, ty: cy - 8, anchor: 'middle' },
+        { x: cx - w / 2, y: cy + 6, tx: cx, ty: cy + 6 + LABEL_SIZE, anchor: 'middle' },
+      ];
+      const clear = (o: (typeof options)[number]) =>
+        o.x >= offsetX &&
+        o.x + w <= offsetX + mapWidth &&
+        !badges.some(
+          ([bx, by]) =>
+            bx > o.x - BADGE_RADIUS && bx < o.x + w + BADGE_RADIUS && by > o.y - BADGE_RADIUS && by < o.y + h + BADGE_RADIUS,
+        ) &&
+        !taken.some((t) => o.x < t.x + t.w && o.x + w > t.x && o.y < t.y + t.h && o.y + h > t.y);
+      const choice = options.find(clear) ?? options[0];
+      taken.push({ x: choice.x, y: choice.y, w, h });
+      return { key: v.key, name: v.name, cx, cy, tx: choice.tx, ty: choice.ty, anchor: choice.anchor };
+    });
+  };
   const ranked = rankings.ridgeView.ranked.length;
 
   const savePng = () => {
@@ -85,7 +120,7 @@ export default function ViewGridCompare({ result, rankings, bounds, roads, margi
         if (!blob) return;
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
-        a.download = `view-grid-${plan.cellSize}m-${new Date().toISOString().slice(0, 10)}.png`;
+        a.download = `view-grid-${plan.cellSize}m-${result.finishedAt.slice(0, 10)}.png`;
         a.click();
         URL.revokeObjectURL(a.href);
       }, 'image/png');
@@ -146,7 +181,7 @@ export default function ViewGridCompare({ result, rankings, bounds, roads, margi
           onClick={() => onPick(cell)}
           style={{ cursor: 'pointer' }}
         >
-          <circle r={10} fill={fill} stroke="#ffffff" strokeWidth={2} />
+          <circle r={BADGE_RADIUS} fill={fill} stroke="#ffffff" strokeWidth={2} />
           <text y={4} fontSize={12} fontWeight={700} fill="#ffffff" textAnchor="middle">
             {rank}
           </text>
@@ -184,29 +219,29 @@ export default function ViewGridCompare({ result, rankings, bounds, roads, margi
           })}
           <path d={roadPath} fill="none" stroke="#1f2933" strokeOpacity={0.3} strokeWidth={0.6} />
           <rect x={offsetX} y={offsetY} width={mapWidth} height={mapHeight} fill="none" stroke="#9aa7b6" strokeWidth={1} />
-          {landmarks.map((v) => {
-            // Names near the right edge are written to the left of their dot, so they stay on the map
-            const flip = px(v.x) > offsetX + mapWidth * 0.75;
-            return (
-              <g key={v.key} transform={`translate(${px(v.x)} ${pz(v.z)})`}>
-                <circle r={3} fill="#ffffff" stroke={INK} strokeWidth={1.2} />
-                <text
-                  x={flip ? -6 : 6}
-                  y={4}
-                  fontSize={10}
-                  fill={INK}
-                  stroke="#ffffff"
-                  strokeWidth={2.5}
-                  paintOrder="stroke"
-                  textAnchor={flip ? 'end' : 'start'}
-                >
-                  {v.name}
-                </text>
-              </g>
-            );
-          })}
           {ranking.worst.map((cell, i) => badge(cell, i + 1, VIEW_WORST_COLOR))}
           {ranking.best.map((cell, i) => badge(cell, i + 1, VIEW_BEST_COLOR))}
+          {placeLabels(ranking).map((label) => (
+            <g key={label.key}>
+              <circle cx={label.cx} cy={label.cy} r={3} fill="#ffffff" stroke={INK} strokeWidth={1.2} />
+              {/* A white copy underneath keeps the name readable over any cell colour */}
+              <text
+                x={label.tx}
+                y={label.ty}
+                fontSize={LABEL_SIZE}
+                fill="#ffffff"
+                stroke="#ffffff"
+                strokeWidth={3}
+                strokeLinejoin="round"
+                textAnchor={label.anchor}
+              >
+                {label.name}
+              </text>
+              <text x={label.tx} y={label.ty} fontSize={LABEL_SIZE} fill={INK} textAnchor={label.anchor}>
+                {label.name}
+              </text>
+            </g>
+          ))}
           <text x={offsetX + mapWidth - 8} y={offsetY + 18} fontSize={12} fontWeight={700} fill={INK} textAnchor="end">
             N ↑
           </text>

@@ -43,7 +43,12 @@ export interface ViewGridResult {
   cells: ViewCell[];
   /** Eye height (m) the cells were measured at */
   eyeHeight: number;
+  /** When the run finished, as an ISO timestamp */
+  finishedAt: string;
 }
+
+/** One ranking per indicator, all over the same cells. */
+export type ViewRankings = Record<ViewIndicator, ViewRanking>;
 
 export interface ViewGridProgress {
   done: number;
@@ -66,7 +71,10 @@ interface ViewGridPanelProps {
   indicator: ViewIndicator;
   progress: ViewGridProgress | null;
   result: ViewGridResult | null;
-  ranking: ViewRanking | null;
+  rankings: ViewRankings | null;
+  /** Whether a finished run saves its CSV by itself */
+  autoSave: boolean;
+  onAutoSave: (on: boolean) => void;
   onCellSize: (size: number) => void;
   onMargin: (margin: number) => void;
   onEyeHeight: (height: number) => void;
@@ -81,8 +89,12 @@ interface ViewGridPanelProps {
 
 const km = (meters: number) => (meters / 1000).toFixed(1);
 
-function toCsv(result: ViewGridResult, ranking: ViewRanking | null): string {
-  const rank = new Map(ranking?.ranked.map((cell, i) => [cell, i + 1]));
+/** One row per cell with every measure, and the cell's rank under each indicator. */
+function toCsv(result: ViewGridResult, rankings: ViewRankings | null): string {
+  const ranks = VIEW_INDICATORS.map(
+    (i) => new Map(rankings?.[i.key].ranked.map((cell, index) => [cell, index + 1])),
+  );
+  const excluded = rankings?.ridgeView.excluded;
   const header = [
     '열',
     '행',
@@ -99,13 +111,16 @@ function toCsv(result: ViewGridResult, ranking: ViewRanking | null): string {
     '능선 가시율 360°(%)',
     '하늘 개방도(%)',
     '돌파 건물(동)',
-    '순위',
+    ...VIEW_INDICATORS.map((i) => `순위: ${i.label}`),
     '비고',
   ];
   const lines = result.cells.map((cell) => {
     const [x, z] = cell.point ?? [cell.cx, cell.cz];
     const [lon, lat] = metersToLonLat(x, z);
     const place = [cell.col + 1, cell.row + 1, lon.toFixed(6), lat.toFixed(6), x.toFixed(1), z.toFixed(1)];
+    const note = [excluded?.has(cell) ? '가장자리 제외' : '', cell.point && cell.ridgeVisibility === null ? '능선 없음' : '']
+      .filter(Boolean)
+      .join(' · ');
     const values = cell.point
       ? [
           result.eyeHeight,
@@ -117,13 +132,25 @@ function toCsv(result: ViewGridResult, ranking: ViewRanking | null): string {
           cell.ridgeVisibility === null ? '' : (cell.ridgeVisibility * 100).toFixed(0),
           (cell.skyOpenness * 100).toFixed(0),
           cell.intrudingCount,
-          rank.get(cell) ?? '',
-          cell.ridgeVisibility === null ? '능선 없음' : '',
+          ...ranks.map((rank) => rank.get(cell) ?? ''),
+          note,
         ]
-      : [result.eyeHeight, '', '', '', '', '', '', '', '', '', '건물로 덮임'];
+      : [result.eyeHeight, '', '', '', '', '', '', '', '', ...ranks.map(() => ''), '건물로 덮임'];
     return [...place, ...values].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',');
   });
   return [header.join(','), ...lines].join('\n');
+}
+
+/** Saves every cell of a result as a CSV file. */
+export function downloadGridCsv(result: ViewGridResult, rankings: ViewRankings | null) {
+  // BOM so Excel on Windows reads the Korean headers as UTF-8
+  const blob = new Blob(['\ufeff', toCsv(result, rankings)], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `view-grid-${result.plan.cellSize}m-${result.finishedAt.slice(0, 10)}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 /** Runs the skyline analysis over a grid and lists the cells with the best and worst views. */
@@ -138,7 +165,9 @@ export default function ViewGridPanel({
   indicator,
   progress,
   result,
-  ranking,
+  rankings,
+  autoSave,
+  onAutoSave,
   onCellSize,
   onMargin,
   onEyeHeight,
@@ -162,6 +191,7 @@ export default function ViewGridPanel({
     }
   };
 
+  const ranking = rankings ? rankings[indicator] : null;
   const meta = VIEW_INDICATORS.find((i) => i.key === indicator) ?? VIEW_INDICATORS[0];
   const digits = indicator === 'ridgeView' ? 2 : 0;
   const format = (value: number) => `${value.toFixed(digits)}${meta.unit}`;
@@ -169,18 +199,6 @@ export default function ViewGridPanel({
   const cellCount = sizes.find((s) => s.size === cellSize)?.cells ?? 0;
   const standing = result && ranking ? result.cells.filter((c) => c.point && !ranking.excluded.has(c)).length : 0;
   const stale = result !== null && (result.eyeHeight !== eyeHeight || result.plan.cellSize !== cellSize);
-
-  const download = () => {
-    if (!result) return;
-    // BOM so Excel on Windows reads the Korean headers as UTF-8
-    const blob = new Blob(['﻿', toCsv(result, ranking)], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `view-grid-${result.plan.cellSize}m-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
 
   const row = (cell: ViewCell, i: number, kind: 'best' | 'worst') => (
     <li key={`${cell.col}-${cell.row}`}>
@@ -247,6 +265,11 @@ export default function ViewGridPanel({
           <span>m</span>
         </div>
       </div>
+
+      <label className="view-grid-check">
+        <input type="checkbox" checked={autoSave} onChange={(event) => onAutoSave(event.target.checked)} />
+        끝나면 CSV 자동 저장
+      </label>
 
       {running ? (
         <div className="view-grid-run">
@@ -344,9 +367,10 @@ export default function ViewGridPanel({
             </>
           )}
           <div className="view-grid-run">
-            <button type="button" onClick={download}>
+            <button type="button" onClick={() => downloadGridCsv(result, rankings)}>
               CSV 내보내기
             </button>
+            <span>{new Date(result.finishedAt).toLocaleString('ko-KR', { dateStyle: 'short', timeStyle: 'short' })} 분석</span>
           </div>
         </>
       )}

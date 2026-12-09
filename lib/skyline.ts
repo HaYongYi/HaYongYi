@@ -19,6 +19,11 @@ export const TERRAIN_RANGE = 12000;
 const TERRAIN_STEP = 45;
 /** A terrain line steeper than this (deg) counts as a visible natural ridge. */
 export const RIDGE_MIN_ANGLE = 1;
+/**
+ * The ground that forms the terrain line has to be at least this far away (m) to count as a
+ * ridge. Nearer than that it is the slope the viewer stands on, not a mountain in the view.
+ */
+export const RIDGE_MIN_DISTANCE = 500;
 /** Intrusion runs no wider than this (deg) count as solitary, wider ones as clustered. */
 const SOLITARY_MAX_WIDTH = 3;
 /** Minimum prominence (deg) for a bump in the silhouette to count as a peak. */
@@ -27,6 +32,8 @@ const PEAK_PROMINENCE = 0.5;
 export interface SkylineBin {
   /** Elevation angle of the terrain line, degrees above the horizon */
   terrain: number;
+  /** True when the terrain line here is a ridge: high enough, and formed by distant ground */
+  ridge: boolean;
   /** Elevation angle of the highest building, degrees above the horizon (−90 when none) */
   building: number;
   /** Building that forms the silhouette in this bin */
@@ -36,7 +43,7 @@ export interface SkylineBin {
 export interface SkylineMetrics {
   /** Share of all directions where a building forms the skyline (above terrain) */
   buildingSkylineShare: number;
-  /** Among directions with a natural ridge, share where buildings rise above it */
+  /** Among directions with a natural ridge (distant, high enough), share where buildings rise above it */
   naturalViewObstruction: number;
   /** Number of peaks in the combined silhouette */
   peaks: number;
@@ -85,25 +92,39 @@ function insideGrid(grid: ElevationGrid, x: number, z: number): boolean {
   return col >= 0 && row >= 0 && col <= grid.ncols - 1 && row <= grid.nrows - 1;
 }
 
-/** Terrain elevation angle per azimuth: the steepest ground sample along each ray. */
-function terrainProfile(grid: ElevationGrid | null, vx: number, vz: number, eyeY: number): number[] {
-  const profile = new Array<number>(AZIMUTH_BINS).fill(0);
-  if (!grid) return profile;
+/**
+ * Terrain line per azimuth: the elevation angle of the steepest ground sample along each ray,
+ * and whether that sample is far enough away to be a ridge rather than the slope underfoot.
+ */
+function terrainProfile(
+  grid: ElevationGrid | null,
+  vx: number,
+  vz: number,
+  eyeY: number,
+): { angles: number[]; ridge: boolean[] } {
+  const angles = new Array<number>(AZIMUTH_BINS).fill(0);
+  const ridge = new Array<boolean>(AZIMUTH_BINS).fill(false);
+  if (!grid) return { angles, ridge };
   for (let i = 0; i < AZIMUTH_BINS; i++) {
     const az = ((i + 0.5) / AZIMUTH_BINS) * 2 * Math.PI;
     const sx = Math.sin(az);
     const sz = -Math.cos(az);
     let best = -90;
+    let bestDistance = 0;
     for (let s = TERRAIN_STEP; s <= TERRAIN_RANGE; s += TERRAIN_STEP) {
       const x = vx + sx * s;
       const z = vz + sz * s;
       if (!insideGrid(grid, x, z)) break;
       const angle = Math.atan2(elevationAt(grid, x, z) - eyeY, s) * DEG;
-      if (angle > best) best = angle;
+      if (angle > best) {
+        best = angle;
+        bestDistance = s;
+      }
     }
-    profile[i] = Math.max(best, 0);
+    angles[i] = Math.max(best, 0);
+    ridge[i] = best >= RIDGE_MIN_ANGLE && bestDistance >= RIDGE_MIN_DISTANCE;
   }
-  return profile;
+  return { angles, ridge };
 }
 
 /** Where a building sits in the 360° view: distance to its nearest point and the bins it covers. */
@@ -211,7 +232,12 @@ export function analyzeSkyline(
   const terrain = terrainProfile(grid, vx, vz, eyeY);
   const { angles, ids } = buildingProfile(buildings, grid, vx, vz, eyeY);
 
-  const bins: SkylineBin[] = terrain.map((t, i) => ({ terrain: t, building: angles[i], buildingId: ids[i] }));
+  const bins: SkylineBin[] = terrain.angles.map((t, i) => ({
+    terrain: t,
+    ridge: terrain.ridge[i],
+    building: angles[i],
+    buildingId: ids[i],
+  }));
 
   const visibleIds = new Set<string>();
   const intrudingIds = new Set<string>();
@@ -235,7 +261,7 @@ export function analyzeSkyline(
       intrusion[i] = true;
       intrudingIds.add(buildingId as string);
     }
-    if (t >= RIDGE_MIN_ANGLE) {
+    if (bins[i].ridge) {
       ridgeBins++;
       if (above) obstructedRidgeBins++;
     }

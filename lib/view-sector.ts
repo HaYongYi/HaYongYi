@@ -1,5 +1,5 @@
 import { elevationAt, type ElevationGrid } from './elevation';
-import { AZIMUTH_BINS, RIDGE_MIN_ANGLE, binOf, footprintSpan, type SkylineResult } from './skyline';
+import { AZIMUTH_BINS, binOf, footprintSpan, type SkylineResult } from './skyline';
 import type { Building } from './types';
 
 /**
@@ -61,10 +61,10 @@ export function sectorOf(result: SkylineResult, center: number, width = VIEW_WID
   let visibleRidge = 0;
   let totalRidge = 0;
   for (let k = 0; k < binCount; k++) {
-    const { terrain, building, buildingId } = result.bins[(firstBin + k) % AZIMUTH_BINS];
+    const { terrain, ridge, building, buildingId } = result.bins[(firstBin + k) % AZIMUTH_BINS];
     const above = building > terrain && buildingId !== null;
     if (above) intrudingIds.add(buildingId as string);
-    if (terrain < RIDGE_MIN_ANGLE) continue;
+    if (!ridge) continue;
     ridgeBins++;
     totalRidge += terrain;
     if (!above) {
@@ -162,8 +162,8 @@ export function heightLimits(
     for (let k = 0; k <= span.count; k++) {
       const i = (span.first + k) % AZIMUTH_BINS;
       if (!inSector(sector, i)) continue;
-      const terrain = result.bins[i].terrain;
-      if (terrain >= RIDGE_MIN_ANGLE && terrain < ridge) ridge = terrain;
+      const bin = result.bins[i];
+      if (bin.ridge && bin.terrain < ridge) ridge = bin.terrain;
     }
     if (ridge === Infinity) continue;
     const sightLine = result.eyeY + span.nearest * Math.tan(ridge * RAD);

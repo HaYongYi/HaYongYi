@@ -1,5 +1,5 @@
 import type { ElevationGrid } from './elevation';
-import { RIDGE_MIN_ANGLE, analyzeSkyline } from './skyline';
+import { analyzeSkyline } from './skyline';
 import type { Building } from './types';
 import { bestSector } from './view-sector';
 import { targetsInSector } from './viewpoints';
@@ -178,7 +178,7 @@ export function analyzeCell(
   const best = bestSector(result);
   cell.skyOpenness = result.metrics.skyOpenness;
   cell.intrudingCount = result.metrics.intrudingCount;
-  if (result.bins.some((b) => b.terrain >= RIDGE_MIN_ANGLE)) {
+  if (result.bins.some((b) => b.ridge)) {
     cell.ridgeVisibility = 1 - result.metrics.naturalViewObstruction;
   }
   if (best) {

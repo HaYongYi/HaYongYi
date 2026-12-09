@@ -12,7 +12,7 @@ import { elevationAt, type ElevationGrid } from '@/lib/elevation';
 import { floodScreening, type FloodClass } from '@/lib/flood-risk';
 import { submergedCells } from '@/lib/water-level';
 import { findEvacuationRoute, type EvacuationRoute, type Shelter } from '@/lib/evacuation';
-import { AZIMUTH_BINS, EYE_HEIGHT, RIDGE_MIN_ANGLE, analyzeSkyline, type SkylineResult } from '@/lib/skyline';
+import { AZIMUTH_BINS, EYE_HEIGHT, analyzeSkyline, type SkylineResult } from '@/lib/skyline';
 import { VIEW_WIDTH, bestSector, heightLimits, inSector, sectorOf, type HeightLimits, type ViewSector } from '@/lib/view-sector';
 import SkylinePanel from '@/components/SkylinePanel';
 import ViewpointTable, { type ViewpointRow } from '@/components/ViewpointTable';
@@ -24,12 +24,15 @@ import {
   gridDimensions,
   planGrid,
   rankCells,
+  type GridPlan,
   type ViewCell,
   type ViewIndicator,
   type ViewRanking,
 } from '@/lib/view-grid';
 import ViewGridCompare from '@/components/ViewGridCompare';
+import type { GridMessage, GridRequest } from '@/lib/view-grid.worker';
 import ViewGridPanel, {
+  downloadGridCsv,
   VIEW_BEST_COLOR,
   VIEW_EMPTY_COLOR,
   VIEW_RAMP,
@@ -117,6 +120,8 @@ const VIEW_GRID_MAX_CELLS = 5000;
 const VIEW_GRID_DEFAULT_CELLS = 400;
 /** Time (ms) spent on cells before the browser gets a turn to draw and take input. */
 const VIEW_GRID_SLICE = 32;
+/** Browser storage key of the last finished run. The suffix changes with the analysis method. */
+const VIEW_GRID_STORE = 'view-grid-result:v2';
 /**
  * Edge margins (m) on offer. Nothing is modelled beyond the edge, so views from cells near
  * it look more open than they are; those cells are always left out of the ranking, and the
@@ -634,38 +639,116 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     gridCellSize ??
     (gridSizes.find((s) => s.cells <= VIEW_GRID_DEFAULT_CELLS) ?? gridSizes[gridSizes.length - 1])?.size ??
     VIEW_GRID_SIZES[VIEW_GRID_SIZES.length - 1];
-  // Cells are analysed in short slices, so the page keeps drawing and the run can be stopped
+  // Whether a finished run saves its CSV by itself, and whether one is waiting to be saved
+  const [gridAutoSave, setGridAutoSave] = useState(true);
+  const gridAutoSaveRef = useRef(true);
+  const gridSavePending = useRef(false);
+  useEffect(() => {
+    gridAutoSaveRef.current = gridAutoSave;
+  }, [gridAutoSave]);
+  // Identifies the model a stored result belongs to
+  const gridSignature = `${buildings.length}|${[bounds.minX, bounds.maxX, bounds.minZ, bounds.maxZ].map(Math.round).join(',')}`;
+  // The run happens in a worker, so the page stays responsive and a background tab keeps its
+  // speed. Where a worker cannot start, the cells are analysed here in short slices instead.
   useEffect(() => {
     if (!gridRun || elevation === undefined) return;
-    const plan = planGrid(bounds, gridRun.cellSize, buildings);
-    const total = plan.points.length;
-    const cells: ViewCell[] = [];
     const started = performance.now();
-    let timer: ReturnType<typeof setTimeout>;
-    const slice = () => {
-      const until = performance.now() + VIEW_GRID_SLICE;
-      while (cells.length < total && performance.now() < until) {
-        cells.push(analyzeCell(plan, cells.length, buildings, elevation ?? null, gridRun.eyeHeight));
-      }
-      if (cells.length < total) {
-        const perCell = (performance.now() - started) / cells.length;
-        setGridProgress({ done: cells.length, total, secondsLeft: (perCell * (total - cells.length)) / 1000 });
-        timer = setTimeout(slice, 0);
-      } else {
-        setGridResult({ plan, cells, eyeHeight: gridRun.eyeHeight });
-        setCompareOpen(true);
-        setGridProgress(null);
-        setGridRun(null);
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let worker: Worker | null = null;
+    const progress = (done: number, total: number) =>
+      setGridProgress({
+        done,
+        total,
+        secondsLeft: done > 0 ? (((performance.now() - started) / done) * (total - done)) / 1000 : null,
+      });
+    const finish = (plan: GridPlan, cells: ViewCell[]) => {
+      const result = { plan, cells, eyeHeight: gridRun.eyeHeight, finishedAt: new Date().toISOString() };
+      gridSavePending.current = gridAutoSaveRef.current;
+      setGridResult(result);
+      setCompareOpen(true);
+      setGridProgress(null);
+      setGridRun(null);
+      // Kept in the browser too, so a reload does not lose a long run
+      try {
+        localStorage.setItem(VIEW_GRID_STORE, JSON.stringify({ signature: gridSignature, result }));
+      } catch {
+        // Storage is full or blocked; the result is still on screen
       }
     };
-    setGridProgress({ done: 0, total, secondsLeft: null });
-    timer = setTimeout(slice, 0);
-    return () => clearTimeout(timer);
+    const runHere = () => {
+      const plan = planGrid(bounds, gridRun.cellSize, buildings);
+      const total = plan.points.length;
+      const cells: ViewCell[] = [];
+      const slice = () => {
+        if (stopped) return;
+        const until = performance.now() + VIEW_GRID_SLICE;
+        while (cells.length < total && performance.now() < until) {
+          cells.push(analyzeCell(plan, cells.length, buildings, elevation ?? null, gridRun.eyeHeight));
+        }
+        if (cells.length < total) {
+          progress(cells.length, total);
+          timer = setTimeout(slice, 0);
+        } else {
+          finish(plan, cells);
+        }
+      };
+      progress(0, total);
+      timer = setTimeout(slice, 0);
+    };
+    try {
+      worker = new Worker(new URL('../lib/view-grid.worker.ts', import.meta.url));
+      worker.onmessage = (event: MessageEvent<GridMessage>) => {
+        if (stopped) return;
+        if (event.data.type === 'progress') progress(event.data.done, event.data.total);
+        else finish(event.data.plan, event.data.cells);
+      };
+      worker.onerror = () => {
+        worker?.terminate();
+        worker = null;
+        if (!stopped) runHere();
+      };
+      const request: GridRequest = {
+        bounds,
+        cellSize: gridRun.cellSize,
+        eyeHeight: gridRun.eyeHeight,
+        // Only what the analysis reads, so the copy sent to the worker stays small
+        buildings: buildings.map(({ id, x, z, width, depth, height, underground }) => ({
+          id,
+          x,
+          z,
+          width,
+          depth,
+          height,
+          underground,
+        })),
+        grid: elevation ?? null,
+      };
+      worker.postMessage(request);
+    } catch {
+      runHere();
+    }
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      worker?.terminate();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gridRun, buildings, elevation, bounds]);
-  // A result belongs to the model it was computed on
+  // A result belongs to the model it was computed on: a stored one comes back only for the same model
   useEffect(() => {
-    setGridResult(null);
-  }, [buildings, elevation]);
+    let stored: ViewGridResult | null = null;
+    try {
+      const saved = JSON.parse(localStorage.getItem(VIEW_GRID_STORE) ?? 'null') as {
+        signature: string;
+        result: ViewGridResult;
+      } | null;
+      if (saved && saved.signature === gridSignature && Array.isArray(saved.result?.cells)) stored = saved.result;
+    } catch {
+      // Unreadable storage is the same as none
+    }
+    setGridResult(stored);
+  }, [gridSignature]);
   // Every indicator is ranked over the same cells, so the three results can be shown together
   const gridRankings = useMemo(() => {
     if (!gridResult) return null;
@@ -679,6 +762,12 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     return { ridgeView: rank('ridgeView'), ridgeVisibility: rank('ridgeVisibility'), skyOpenness: rank('skyOpenness') };
   }, [gridResult, gridMargin, bounds]);
   const gridRanking = gridRankings ? gridRankings[gridIndicator] : null;
+  // The CSV of a finished run is saved once its rankings exist
+  useEffect(() => {
+    if (!gridSavePending.current || !gridResult || !gridRankings) return;
+    gridSavePending.current = false;
+    downloadGridCsv(gridResult, gridRankings);
+  }, [gridResult, gridRankings]);
   // Opening the page with ?grid=run starts the analysis straight away
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get('grid') !== 'run') return;
@@ -1212,8 +1301,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       const positions: number[] = [];
       for (let k = 0; k < sector.binCount; k++) {
         const i = (sector.firstBin + k) % AZIMUTH_BINS;
+        if (!result.bins[i].ridge) continue;
         const ridge = result.bins[i].terrain;
-        if (ridge < RIDGE_MIN_ANGLE) continue;
         const rise = Math.tan((ridge * Math.PI) / 180) * SECTOR_REACH;
         const [ax, az] = at(i * binWidth, SECTOR_REACH);
         const [bx, bz] = at((i + 1) * binWidth, SECTOR_REACH);
@@ -1674,7 +1763,9 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           indicator={gridIndicator}
           progress={gridProgress}
           result={gridResult}
-          ranking={gridRanking}
+          rankings={gridRankings}
+          autoSave={gridAutoSave}
+          onAutoSave={setGridAutoSave}
           margins={gridMargins}
           margin={gridMargin}
           onMargin={setGridMarginChoice}
