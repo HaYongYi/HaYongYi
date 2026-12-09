@@ -28,6 +28,7 @@ import {
   type ViewIndicator,
   type ViewRanking,
 } from '@/lib/view-grid';
+import ViewGridCompare from '@/components/ViewGridCompare';
 import ViewGridPanel, {
   VIEW_BEST_COLOR,
   VIEW_EMPTY_COLOR,
@@ -118,11 +119,12 @@ const VIEW_GRID_DEFAULT_CELLS = 400;
 const VIEW_GRID_SLICE = 32;
 /**
  * Edge margins (m) on offer. Nothing is modelled beyond the edge, so views from cells near
- * it look more open than they are; those cells can be left out of the ranking.
+ * it look more open than they are; those cells are always left out of the ranking, and the
+ * widest margin that fits is the default.
  */
-const VIEW_GRID_MARGINS = [0, 250, 500, 1000];
-/** The default margin is the widest one within this share of the area's shorter side. */
-const VIEW_GRID_DEFAULT_MARGIN = 0.12;
+const VIEW_GRID_MARGINS = [100, 250, 500, 1000];
+/** A margin is offered while twice its width stays within this share of the area's shorter side. */
+const VIEW_GRID_MARGIN_SHARE = 0.6;
 
 /** The grid result as the scene draws it: every cell coloured, the extremes numbered. */
 interface ViewGridView {
@@ -618,10 +620,11 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   const [gridIndicator, setGridIndicator] = useState<ViewIndicator>('ridgeView');
   const shortSide = Math.min(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ);
   // A margin has to leave a good part of the area inside it
-  const gridMargins = VIEW_GRID_MARGINS.filter((m) => m * 2 <= shortSide * 0.6);
+  const gridMargins = VIEW_GRID_MARGINS.filter((m) => m * 2 <= shortSide * VIEW_GRID_MARGIN_SHARE);
   const [gridMarginChoice, setGridMarginChoice] = useState<number | null>(null);
-  const gridMargin =
-    gridMarginChoice ?? Math.max(0, ...gridMargins.filter((m) => m <= shortSide * VIEW_GRID_DEFAULT_MARGIN));
+  const gridMargin = gridMarginChoice ?? Math.max(0, ...gridMargins);
+  // The three indicators side by side; opens by itself when a run finishes
+  const [compareOpen, setCompareOpen] = useState(false);
   // A run in progress: set to start, cleared when it finishes or is stopped
   const [gridRun, setGridRun] = useState<{ cellSize: number; eyeHeight: number } | null>(null);
   const [gridProgress, setGridProgress] = useState<ViewGridProgress | null>(null);
@@ -650,6 +653,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
         timer = setTimeout(slice, 0);
       } else {
         setGridResult({ plan, cells, eyeHeight: gridRun.eyeHeight });
+        setCompareOpen(true);
         setGridProgress(null);
         setGridRun(null);
       }
@@ -662,20 +666,26 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   useEffect(() => {
     setGridResult(null);
   }, [buildings, elevation]);
-  const gridRanking = useMemo(
-    () =>
-      gridResult
-        ? rankCells(gridResult.cells, gridIndicator, {
-            exclude: (cell) =>
-              gridMargin > 0 &&
-              (cell.cx - bounds.minX < gridMargin ||
-                bounds.maxX - cell.cx < gridMargin ||
-                cell.cz - bounds.minZ < gridMargin ||
-                bounds.maxZ - cell.cz < gridMargin),
-          })
-        : null,
-    [gridResult, gridIndicator, gridMargin, bounds],
-  );
+  // Every indicator is ranked over the same cells, so the three results can be shown together
+  const gridRankings = useMemo(() => {
+    if (!gridResult) return null;
+    const exclude = (cell: ViewCell) =>
+      gridMargin > 0 &&
+      (cell.cx - bounds.minX < gridMargin ||
+        bounds.maxX - cell.cx < gridMargin ||
+        cell.cz - bounds.minZ < gridMargin ||
+        bounds.maxZ - cell.cz < gridMargin);
+    const rank = (indicator: ViewIndicator) => rankCells(gridResult.cells, indicator, { exclude });
+    return { ridgeView: rank('ridgeView'), ridgeVisibility: rank('ridgeVisibility'), skyOpenness: rank('skyOpenness') };
+  }, [gridResult, gridMargin, bounds]);
+  const gridRanking = gridRankings ? gridRankings[gridIndicator] : null;
+  // Opening the page with ?grid=run starts the analysis straight away
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('grid') !== 'run') return;
+    setGridOpen(true);
+    setGridRun({ cellSize, eyeHeight });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   useEffect(() => {
     gridViewRef.current =
       gridOpen && gridResult && gridRanking ? { result: gridResult, indicator: gridIndicator, ranking: gridRanking } : null;
@@ -1673,11 +1683,27 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           onIndicator={setGridIndicator}
           onRun={() => setGridRun({ cellSize, eyeHeight })}
           onStop={stopGrid}
+          onCompare={() => setCompareOpen(true)}
           onPick={showCell}
           onClose={() => {
             stopGrid();
             setGridOpen(false);
+            setCompareOpen(false);
           }}
+        />
+      )}
+      {gridOpen && compareOpen && gridResult && gridRankings && (
+        <ViewGridCompare
+          result={gridResult}
+          rankings={gridRankings}
+          bounds={bounds}
+          roads={roads}
+          margin={gridMargin}
+          onPick={(cell) => {
+            setCompareOpen(false);
+            showCell(cell);
+          }}
+          onClose={() => setCompareOpen(false)}
         />
       )}
       {tableOpen && viewpointRows.length > 0 && (

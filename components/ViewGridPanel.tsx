@@ -19,6 +19,22 @@ export const VIEW_EMPTY_COLOR = '#9aa0a6';
 export const VIEW_BEST_COLOR = '#1d4ed8';
 export const VIEW_WORST_COLOR = '#c1121f';
 
+/** Colour of the ramp at t, from 0 (worst) to 1 (best), as a CSS hex string. */
+export function rampColor(t: number): string {
+  const position = Math.min(Math.max(t, 0), 1) * (VIEW_RAMP.length - 1);
+  const i = Math.min(Math.floor(position), VIEW_RAMP.length - 2);
+  const channel = (hex: string, at: number) => parseInt(hex.slice(at, at + 2), 16);
+  return `#${[1, 3, 5]
+    .map((at) => {
+      const from = channel(VIEW_RAMP[i], at);
+      const to = channel(VIEW_RAMP[i + 1], at);
+      return Math.round(from + (to - from) * (position - i))
+        .toString(16)
+        .padStart(2, '0');
+    })
+    .join('')}`;
+}
+
 const MIN_EYE_HEIGHT = 0.5;
 const MAX_EYE_HEIGHT = 500;
 
@@ -43,7 +59,7 @@ interface ViewGridPanelProps {
   /** Cell sizes on offer with the number of cells each gives */
   sizes: { size: number; cells: number }[];
   cellSize: number;
-  /** Edge margins (m) on offer, and the one in use; cells inside the margin are not ranked */
+  /** Edge margins (m) on offer, and the one in use; cells inside the margin are never ranked */
   margins: number[];
   margin: number;
   eyeHeight: number;
@@ -57,6 +73,8 @@ interface ViewGridPanelProps {
   onIndicator: (indicator: ViewIndicator) => void;
   onRun: () => void;
   onStop: () => void;
+  /** Opens the three indicators side by side */
+  onCompare: () => void;
   onPick: (cell: ViewCell) => void;
   onClose: () => void;
 }
@@ -127,6 +145,7 @@ export default function ViewGridPanel({
   onIndicator,
   onRun,
   onStop,
+  onCompare,
   onPick,
   onClose,
 }: ViewGridPanelProps) {
@@ -277,6 +296,11 @@ export default function ViewGridPanel({
             <i style={{ background: `linear-gradient(to right, ${VIEW_RAMP.join(', ')})` }} />
             <span>{format(ranking.max)}</span>
           </div>
+          <div className="view-grid-run">
+            <button type="button" className="primary" onClick={onCompare}>
+              3개 지표 결과 보기
+            </button>
+          </div>
           {margins.length > 1 && (
             <div className="view-grid-field">
               <span>가장자리</span>
@@ -289,7 +313,7 @@ export default function ViewGridPanel({
                     aria-pressed={m === margin}
                     onClick={() => onMargin(m)}
                   >
-                    {m === 0 ? '포함' : `${m} m 제외`}
+                    {m} m 제외
                   </button>
                 ))}
               </div>
@@ -301,8 +325,8 @@ export default function ViewGridPanel({
             {standing.toLocaleString()}칸 · 평균 {format(ranking.mean)}
           </p>
           <p className="view-grid-note">
-            모델 밖에는 건물이 없어 가장자리 칸의 조망은 실제보다 좋게 나옵니다. 아래 목록은 서로 3칸 이상 떨어진 곳만
-            싣습니다.
+            모델 밖에는 건물이 없어 가장자리 칸의 조망은 실제보다 좋게 나오므로 순위와 지도에서 뺍니다. 아래 목록은
+            서로 3칸 이상 떨어진 곳만 싣습니다.
           </p>
 
           {ranking.ranked.length === 0 ? (
