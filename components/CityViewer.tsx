@@ -18,6 +18,24 @@ import SkylinePanel from '@/components/SkylinePanel';
 import ViewpointTable, { type ViewpointRow } from '@/components/ViewpointTable';
 import { VIEWPOINTS, targetsInSector, type NamedViewpoint } from '@/lib/viewpoints';
 import { lonLatToMeters } from '@/lib/geo';
+import {
+  analyzeCell,
+  cellValue,
+  gridDimensions,
+  planGrid,
+  rankCells,
+  type ViewCell,
+  type ViewIndicator,
+  type ViewRanking,
+} from '@/lib/view-grid';
+import ViewGridPanel, {
+  VIEW_BEST_COLOR,
+  VIEW_EMPTY_COLOR,
+  VIEW_RAMP,
+  VIEW_WORST_COLOR,
+  type ViewGridProgress,
+  type ViewGridResult,
+} from '@/components/ViewGridPanel';
 
 interface CityViewerProps {
   buildings: Building[];
@@ -87,6 +105,31 @@ interface SkylineView {
 }
 /** Pointer travel (px) above which a press is treated as a camera drag, not a click. */
 const CLICK_TOLERANCE = 4;
+
+/** View grid: cells float just above the roads so the colour shows along the streets. */
+const VIEW_GRID_Y = 0.6;
+/** Cell sizes (m) on offer; only those giving a workable number of cells are shown. */
+const VIEW_GRID_SIZES = [25, 50, 100, 250, 500, 1000];
+const VIEW_GRID_MIN_CELLS = 4;
+const VIEW_GRID_MAX_CELLS = 5000;
+/** The default cell size is the finest one that stays at or under this many cells. */
+const VIEW_GRID_DEFAULT_CELLS = 400;
+/** Time (ms) spent on cells before the browser gets a turn to draw and take input. */
+const VIEW_GRID_SLICE = 32;
+/**
+ * Edge margins (m) on offer. Nothing is modelled beyond the edge, so views from cells near
+ * it look more open than they are; those cells can be left out of the ranking.
+ */
+const VIEW_GRID_MARGINS = [0, 250, 500, 1000];
+/** The default margin is the widest one within this share of the area's shorter side. */
+const VIEW_GRID_DEFAULT_MARGIN = 0.12;
+
+/** The grid result as the scene draws it: every cell coloured, the extremes numbered. */
+interface ViewGridView {
+  result: ViewGridResult;
+  indicator: ViewIndicator;
+  ranking: ViewRanking;
+}
 
 type Bounds = { minX: number; maxX: number; minZ: number; maxZ: number };
 type BuildingMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
@@ -383,6 +426,8 @@ interface CityView {
   setRoute: (path: [number, number][] | null) => void;
   /** Tints silhouette and ridge-crossing buildings, draws the cone of vision and its height limits */
   applySkyline: (view: SkylineView | null) => void;
+  /** Draws the view grid, or clears it when given null */
+  applyViewGrid: (view: ViewGridView | null) => void;
   flyTo: (preset: ViewPreset) => void;
   flyToPoint: (x: number, z: number) => void;
   /** Looks along an azimuth from behind and above a ground point */
@@ -557,6 +602,95 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tableOpen, buildings, elevation, buildingNameById, eyeHeight]);
+
+  // View grid: the same analysis repeated over a grid, to find the best and worst standing points
+  const bounds = useMemo(() => computeBounds(buildings, roads), [buildings, roads]);
+  const gridSizes = useMemo(
+    () =>
+      VIEW_GRID_SIZES.map((size) => {
+        const { cols, rows } = gridDimensions(bounds, size);
+        return { size, cells: cols * rows };
+      }).filter((s) => s.cells >= VIEW_GRID_MIN_CELLS && s.cells <= VIEW_GRID_MAX_CELLS),
+    [bounds],
+  );
+  const [gridOpen, setGridOpen] = useState(false);
+  const [gridCellSize, setGridCellSize] = useState<number | null>(null);
+  const [gridIndicator, setGridIndicator] = useState<ViewIndicator>('ridgeView');
+  const shortSide = Math.min(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ);
+  // A margin has to leave a good part of the area inside it
+  const gridMargins = VIEW_GRID_MARGINS.filter((m) => m * 2 <= shortSide * 0.6);
+  const [gridMarginChoice, setGridMarginChoice] = useState<number | null>(null);
+  const gridMargin =
+    gridMarginChoice ?? Math.max(0, ...gridMargins.filter((m) => m <= shortSide * VIEW_GRID_DEFAULT_MARGIN));
+  // A run in progress: set to start, cleared when it finishes or is stopped
+  const [gridRun, setGridRun] = useState<{ cellSize: number; eyeHeight: number } | null>(null);
+  const [gridProgress, setGridProgress] = useState<ViewGridProgress | null>(null);
+  const [gridResult, setGridResult] = useState<ViewGridResult | null>(null);
+  const gridViewRef = useRef<ViewGridView | null>(null);
+  const cellSize =
+    gridCellSize ??
+    (gridSizes.find((s) => s.cells <= VIEW_GRID_DEFAULT_CELLS) ?? gridSizes[gridSizes.length - 1])?.size ??
+    VIEW_GRID_SIZES[VIEW_GRID_SIZES.length - 1];
+  // Cells are analysed in short slices, so the page keeps drawing and the run can be stopped
+  useEffect(() => {
+    if (!gridRun || elevation === undefined) return;
+    const plan = planGrid(bounds, gridRun.cellSize, buildings);
+    const total = plan.points.length;
+    const cells: ViewCell[] = [];
+    const started = performance.now();
+    let timer: ReturnType<typeof setTimeout>;
+    const slice = () => {
+      const until = performance.now() + VIEW_GRID_SLICE;
+      while (cells.length < total && performance.now() < until) {
+        cells.push(analyzeCell(plan, cells.length, buildings, elevation ?? null, gridRun.eyeHeight));
+      }
+      if (cells.length < total) {
+        const perCell = (performance.now() - started) / cells.length;
+        setGridProgress({ done: cells.length, total, secondsLeft: (perCell * (total - cells.length)) / 1000 });
+        timer = setTimeout(slice, 0);
+      } else {
+        setGridResult({ plan, cells, eyeHeight: gridRun.eyeHeight });
+        setGridProgress(null);
+        setGridRun(null);
+      }
+    };
+    setGridProgress({ done: 0, total, secondsLeft: null });
+    timer = setTimeout(slice, 0);
+    return () => clearTimeout(timer);
+  }, [gridRun, buildings, elevation, bounds]);
+  // A result belongs to the model it was computed on
+  useEffect(() => {
+    setGridResult(null);
+  }, [buildings, elevation]);
+  const gridRanking = useMemo(
+    () =>
+      gridResult
+        ? rankCells(gridResult.cells, gridIndicator, {
+            exclude: (cell) =>
+              gridMargin > 0 &&
+              (cell.cx - bounds.minX < gridMargin ||
+                bounds.maxX - cell.cx < gridMargin ||
+                cell.cz - bounds.minZ < gridMargin ||
+                bounds.maxZ - cell.cz < gridMargin),
+          })
+        : null,
+    [gridResult, gridIndicator, gridMargin, bounds],
+  );
+  useEffect(() => {
+    gridViewRef.current =
+      gridOpen && gridResult && gridRanking ? { result: gridResult, indicator: gridIndicator, ranking: gridRanking } : null;
+    viewRef.current?.applyViewGrid(gridViewRef.current);
+  }, [gridOpen, gridResult, gridRanking, gridIndicator]);
+  const stopGrid = () => {
+    setGridRun(null);
+    setGridProgress(null);
+  };
+  const showCell = (cell: ViewCell) => {
+    if (!cell.point) return;
+    setViewpointMode(false);
+    setViewpoint(cell.point);
+    viewRef.current?.flyToPoint(cell.point[0], cell.point[1]);
+  };
 
   const showViewpoint = (v: NamedViewpoint) => {
     setViewpointMode(false);
@@ -1106,6 +1240,128 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       }
     };
 
+    // View grid: one coloured tile per cell, and numbered badges on the best and worst cells
+    const viewGridGroup = new THREE.Group();
+    scene.add(viewGridGroup);
+    const viewGridMaterial = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const badgeParts: { textures: THREE.Texture[]; materials: THREE.SpriteMaterial[] } = { textures: [], materials: [] };
+    const badge = (label: string, fill: string): THREE.Sprite => {
+      const size = 96;
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = size;
+      const context = canvas.getContext('2d');
+      if (context) {
+        context.beginPath();
+        context.arc(size / 2, size / 2, size / 2 - 6, 0, 2 * Math.PI);
+        context.fillStyle = fill;
+        context.fill();
+        context.lineWidth = 7;
+        context.strokeStyle = '#ffffff';
+        context.stroke();
+        context.fillStyle = '#ffffff';
+        context.font = '700 54px system-ui, sans-serif';
+        context.textAlign = 'center';
+        context.textBaseline = 'middle';
+        context.fillText(label, size / 2, size / 2 + 3);
+      }
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      // A fixed size on screen, drawn over everything, so the badges stay readable at any zoom
+      const material = new THREE.SpriteMaterial({
+        map: texture,
+        sizeAttenuation: false,
+        depthTest: false,
+        depthWrite: false,
+        fog: false,
+      });
+      badgeParts.textures.push(texture);
+      badgeParts.materials.push(material);
+      const sprite = new THREE.Sprite(material);
+      sprite.scale.setScalar(0.045);
+      sprite.renderOrder = 20;
+      return sprite;
+    };
+    const clearViewGrid = () => {
+      for (const child of viewGridGroup.children) {
+        if (child instanceof THREE.Mesh) child.geometry.dispose();
+      }
+      viewGridGroup.clear();
+      for (const texture of badgeParts.textures) texture.dispose();
+      for (const material of badgeParts.materials) material.dispose();
+      badgeParts.textures = [];
+      badgeParts.materials = [];
+    };
+    const applyViewGrid = (view: ViewGridView | null) => {
+      clearViewGrid();
+      if (!view) return;
+      const { plan, cells } = view.result;
+      const { min, max } = view.ranking;
+      const ramp = VIEW_RAMP.map((hex) => new THREE.Color(hex));
+      const empty = new THREE.Color(VIEW_EMPTY_COLOR);
+      const color = new THREE.Color();
+      // Tiles are split into smaller quads so they follow the ground, with a thin gap between cells
+      const parts = Math.min(8, Math.max(1, Math.ceil(plan.cellSize / 45)));
+      const inset = Math.min(2, plan.cellSize * 0.03);
+      const side = plan.cellSize - 2 * inset;
+      const positions: number[] = [];
+      const colors: number[] = [];
+      const indices: number[] = [];
+      for (const cell of cells) {
+        if (!cell.point || view.ranking.excluded.has(cell)) continue;
+        const value = cellValue(cell, view.indicator);
+        if (value === null) {
+          color.copy(empty);
+        } else {
+          const t = max > min ? ((value - min) / (max - min)) * (ramp.length - 1) : ramp.length - 1;
+          const i = Math.min(Math.floor(t), ramp.length - 2);
+          color.copy(ramp[i]).lerp(ramp[i + 1], t - i);
+        }
+        const x0 = cell.cx - plan.cellSize / 2 + inset;
+        const z0 = cell.cz - plan.cellSize / 2 + inset;
+        const base = positions.length / 3;
+        for (let r = 0; r <= parts; r++) {
+          for (let c = 0; c <= parts; c++) {
+            const x = x0 + (side * c) / parts;
+            const z = z0 + (side * r) / parts;
+            positions.push(x, elevationAt(elevation, x, z) + VIEW_GRID_Y, z);
+            colors.push(color.r, color.g, color.b);
+          }
+        }
+        for (let r = 0; r < parts; r++) {
+          for (let c = 0; c < parts; c++) {
+            const a = base + r * (parts + 1) + c;
+            const b = a + 1;
+            const d = a + parts + 1;
+            indices.push(a, d, b, b, d, d + 1);
+          }
+        }
+      }
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+      geometry.setIndex(indices);
+      const tiles = new THREE.Mesh(geometry, viewGridMaterial);
+      tiles.renderOrder = 5;
+      viewGridGroup.add(tiles);
+
+      const mark = (cell: ViewCell, rank: number, fill: string) => {
+        if (!cell.point) return;
+        const sprite = badge(String(rank), fill);
+        const [x, z] = cell.point;
+        sprite.position.set(x, elevationAt(elevation, x, z) + VIEW_GRID_Y, z);
+        viewGridGroup.add(sprite);
+      };
+      view.ranking.worst.forEach((cell, i) => mark(cell, i + 1, VIEW_WORST_COLOR));
+      view.ranking.best.forEach((cell, i) => mark(cell, i + 1, VIEW_BEST_COLOR));
+    };
+    applyViewGrid(gridViewRef.current);
+
     viewRef.current = {
       renderer,
       water,
@@ -1113,6 +1369,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       shelterGroup,
       setRoute,
       applySkyline,
+      applyViewGrid,
       ground,
       relief,
       basement,
@@ -1310,6 +1567,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       clearSector();
       sectorMaterial.dispose();
       limitMaterial.dispose();
+      clearViewGrid();
+      viewGridMaterial.dispose();
       routeGeometry?.dispose();
       routeMaterial.dispose();
       for (const geometry of basementGeometries) geometry.dispose();
@@ -1385,7 +1644,42 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
         <button type="button" className={tableOpen ? 'active' : undefined} onClick={() => setTableOpen((on) => !on)}>
           비교표
         </button>
+        <button
+          type="button"
+          className={gridOpen ? 'active' : undefined}
+          aria-pressed={gridOpen}
+          onClick={() => setGridOpen((on) => !on)}
+          title="영역을 격자로 나눠 조망이 가장 좋은 곳과 나쁜 곳을 찾습니다"
+        >
+          조망 격자
+        </button>
       </div>
+      {gridOpen && (
+        <ViewGridPanel
+          width={bounds.maxX - bounds.minX}
+          height={bounds.maxZ - bounds.minZ}
+          sizes={gridSizes}
+          cellSize={cellSize}
+          eyeHeight={eyeHeight}
+          indicator={gridIndicator}
+          progress={gridProgress}
+          result={gridResult}
+          ranking={gridRanking}
+          margins={gridMargins}
+          margin={gridMargin}
+          onMargin={setGridMarginChoice}
+          onCellSize={setGridCellSize}
+          onEyeHeight={setEyeHeight}
+          onIndicator={setGridIndicator}
+          onRun={() => setGridRun({ cellSize, eyeHeight })}
+          onStop={stopGrid}
+          onPick={showCell}
+          onClose={() => {
+            stopGrid();
+            setGridOpen(false);
+          }}
+        />
+      )}
       {tableOpen && viewpointRows.length > 0 && (
         <ViewpointTable rows={viewpointRows} onPick={showViewpoint} onClose={() => setTableOpen(false)} />
       )}

@@ -1,0 +1,265 @@
+import type { ElevationGrid } from './elevation';
+import { RIDGE_MIN_ANGLE, analyzeSkyline } from './skyline';
+import type { Building } from './types';
+import { bestSector } from './view-sector';
+import { targetsInSector } from './viewpoints';
+
+/**
+ * The skyline analysis repeated over a square grid: one standing point per cell, each
+ * measured exactly like a single clicked viewpoint, so the cells can be ranked from the
+ * best view to the worst. A cell stands for its one sample point, not for an average
+ * over the cell.
+ */
+
+/** What "a good view" is measured by. Higher is better for all three. */
+export type ViewIndicator = 'ridgeView' | 'ridgeVisibility' | 'skyOpenness';
+
+export const VIEW_INDICATORS: { key: ViewIndicator; label: string; unit: string; hint: string }[] = [
+  {
+    key: 'ridgeView',
+    label: '최적 방향 능선 조망',
+    unit: '°',
+    hint: '가장 좋은 60° 방향에서, 건물에 가리지 않고 보이는 능선의 평균 앙각',
+  },
+  {
+    key: 'ridgeVisibility',
+    label: '능선 가시율 (360°)',
+    unit: '%',
+    hint: '능선이 있는 모든 방향 중 건물이 그 위로 솟지 않는 방향의 비율',
+  },
+  {
+    key: 'skyOpenness',
+    label: '하늘 개방도',
+    unit: '%',
+    hint: '모든 방향에서 스카이라인 위로 남는 하늘의 평균 비율',
+  },
+];
+
+export interface GridBounds {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+export interface GridPlan {
+  /** North-west corner of the grid, and the side of one square cell (m) */
+  originX: number;
+  originZ: number;
+  cellSize: number;
+  cols: number;
+  rows: number;
+  /** Standing point per cell in row-major order; null where buildings cover the cell */
+  points: ([number, number] | null)[];
+}
+
+export interface ViewCell {
+  col: number;
+  row: number;
+  /** Centre of the cell */
+  cx: number;
+  cz: number;
+  /** Point the view was measured from; null where buildings cover the whole cell */
+  point: [number, number] | null;
+  /** Mean visible ridge angle over the best cone (deg); 0 when no ridge can be seen */
+  ridgeView: number;
+  /** Share of ridge directions left clear over the full circle; null when no ridge is in sight */
+  ridgeVisibility: number | null;
+  skyOpenness: number;
+  /** Centre of the best cone (deg clockwise from north) and the mountains it faces */
+  direction: number | null;
+  targets: string[];
+  /** Share of the ridge inside the best cone that stays visible */
+  preservation: number;
+  /** Buildings that rise above the terrain line anywhere around the point */
+  intrudingCount: number;
+}
+
+/** Candidate standing points per cell side: the centre first, then a lattice around it. */
+const CANDIDATES_PER_SIDE = 5;
+/** A standing point keeps at least this distance (m) from every building box. */
+const CLEARANCE = 1;
+const BUCKET = 50;
+
+export function gridDimensions(bounds: GridBounds, cellSize: number): { cols: number; rows: number } {
+  return {
+    cols: Math.max(1, Math.ceil((bounds.maxX - bounds.minX) / cellSize)),
+    rows: Math.max(1, Math.ceil((bounds.maxZ - bounds.minZ) / cellSize)),
+  };
+}
+
+/** Offsets inside a unit cell, nearest to the centre first. */
+function candidateOffsets(): [number, number][] {
+  const offsets: [number, number][] = [];
+  for (let i = 0; i < CANDIDATES_PER_SIDE; i++) {
+    for (let j = 0; j < CANDIDATES_PER_SIDE; j++) {
+      offsets.push([(i + 0.5) / CANDIDATES_PER_SIDE - 0.5, (j + 0.5) / CANDIDATES_PER_SIDE - 0.5]);
+    }
+  }
+  return offsets.sort((a, b) => Math.hypot(a[0], a[1]) - Math.hypot(b[0], b[1]));
+}
+
+/**
+ * Lays the grid over the bounds, centred on them, and picks one standing point per cell:
+ * the centre when it is clear of buildings, otherwise the nearest clear lattice point.
+ */
+export function planGrid(bounds: GridBounds, cellSize: number, buildings: Building[]): GridPlan {
+  const { cols, rows } = gridDimensions(bounds, cellSize);
+  const originX = (bounds.minX + bounds.maxX) / 2 - (cols * cellSize) / 2;
+  const originZ = (bounds.minZ + bounds.maxZ) / 2 - (rows * cellSize) / 2;
+
+  // Buildings bucketed by their box, so a point is tested against its neighbours only
+  const buckets = new Map<number, Building[]>();
+  const key = (bx: number, bz: number) => bx * 100003 + bz;
+  for (const b of buildings) {
+    if (b.underground) continue;
+    const x0 = Math.floor((b.x - b.width / 2 - CLEARANCE) / BUCKET);
+    const x1 = Math.floor((b.x + b.width / 2 + CLEARANCE) / BUCKET);
+    const z0 = Math.floor((b.z - b.depth / 2 - CLEARANCE) / BUCKET);
+    const z1 = Math.floor((b.z + b.depth / 2 + CLEARANCE) / BUCKET);
+    for (let bx = x0; bx <= x1; bx++) {
+      for (let bz = z0; bz <= z1; bz++) {
+        const k = key(bx, bz);
+        const list = buckets.get(k);
+        if (list) list.push(b);
+        else buckets.set(k, [b]);
+      }
+    }
+  }
+  const blocked = (x: number, z: number) => {
+    const list = buckets.get(key(Math.floor(x / BUCKET), Math.floor(z / BUCKET)));
+    if (!list) return false;
+    return list.some(
+      (b) => Math.abs(x - b.x) < b.width / 2 + CLEARANCE && Math.abs(z - b.z) < b.depth / 2 + CLEARANCE,
+    );
+  };
+
+  const offsets = candidateOffsets();
+  const points: ([number, number] | null)[] = [];
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const cx = originX + (col + 0.5) * cellSize;
+      const cz = originZ + (row + 0.5) * cellSize;
+      const free = offsets.find(([ox, oz]) => !blocked(cx + ox * cellSize, cz + oz * cellSize));
+      points.push(free ? [cx + free[0] * cellSize, cz + free[1] * cellSize] : null);
+    }
+  }
+  return { originX, originZ, cellSize, cols, rows, points };
+}
+
+/** Measures the view from one cell's standing point. */
+export function analyzeCell(
+  plan: GridPlan,
+  index: number,
+  buildings: Building[],
+  grid: ElevationGrid | null,
+  eyeHeight: number,
+): ViewCell {
+  const col = index % plan.cols;
+  const row = Math.floor(index / plan.cols);
+  const point = plan.points[index];
+  const cell: ViewCell = {
+    col,
+    row,
+    cx: plan.originX + (col + 0.5) * plan.cellSize,
+    cz: plan.originZ + (row + 0.5) * plan.cellSize,
+    point,
+    ridgeView: 0,
+    ridgeVisibility: null,
+    skyOpenness: 0,
+    direction: null,
+    targets: [],
+    preservation: 0,
+    intrudingCount: 0,
+  };
+  if (!point) return cell;
+
+  const result = analyzeSkyline(point, buildings, grid, eyeHeight);
+  const best = bestSector(result);
+  cell.skyOpenness = result.metrics.skyOpenness;
+  cell.intrudingCount = result.metrics.intrudingCount;
+  if (result.bins.some((b) => b.terrain >= RIDGE_MIN_ANGLE)) {
+    cell.ridgeVisibility = 1 - result.metrics.naturalViewObstruction;
+  }
+  if (best) {
+    cell.ridgeView = best.visibleRidge / best.binCount;
+    cell.direction = best.center;
+    cell.targets = targetsInSector(point, best);
+    cell.preservation = best.preservation;
+  }
+  return cell;
+}
+
+/** The cell's value for an indicator, in the indicator's display unit. Null when it has none. */
+export function cellValue(cell: ViewCell, indicator: ViewIndicator): number | null {
+  if (!cell.point) return null;
+  if (indicator === 'ridgeView') return cell.ridgeView;
+  if (indicator === 'skyOpenness') return cell.skyOpenness * 100;
+  return cell.ridgeVisibility === null ? null : cell.ridgeVisibility * 100;
+}
+
+export interface ViewRanking {
+  /** Cells with a value, best first */
+  ranked: ViewCell[];
+  best: ViewCell[];
+  /** Worst first */
+  worst: ViewCell[];
+  /** Cells left out of the ranking altogether */
+  excluded: Set<ViewCell>;
+  min: number;
+  max: number;
+  mean: number;
+}
+
+export interface RankOptions {
+  /** How many places to list at each end */
+  count?: number;
+  /** Listed places keep at least this many cells between them, so neighbours do not fill the list */
+  separation?: number;
+  /** Cells to leave out, for example those near the edge of the model */
+  exclude?: (cell: ViewCell) => boolean;
+}
+
+/**
+ * Orders the cells by the indicator. Ties are broken by the other measures, so a row of
+ * fully blocked cells still comes out in a stable, meaningful order. The best and worst
+ * lists are places rather than cells: a cell next to one already listed is skipped.
+ */
+export function rankCells(cells: ViewCell[], indicator: ViewIndicator, options: RankOptions = {}): ViewRanking {
+  const { count = 5, separation = 3, exclude } = options;
+  const excluded = new Set(exclude ? cells.filter(exclude) : []);
+  const value = (c: ViewCell) => cellValue(c, indicator) as number;
+  const ranked = cells
+    .filter((c) => !excluded.has(c) && cellValue(c, indicator) !== null)
+    .sort(
+      (a, b) =>
+        value(b) - value(a) ||
+        b.ridgeView - a.ridgeView ||
+        (b.ridgeVisibility ?? 0) - (a.ridgeVisibility ?? 0) ||
+        b.skyOpenness - a.skyOpenness ||
+        a.row - b.row ||
+        a.col - b.col,
+    );
+  const near = (a: ViewCell, b: ViewCell) => Math.max(Math.abs(a.col - b.col), Math.abs(a.row - b.row)) < separation;
+  const pick = (ordered: ViewCell[], taken: ViewCell[]) => {
+    const picked: ViewCell[] = [];
+    for (const cell of ordered) {
+      if (picked.length >= count) break;
+      if (!picked.some((p) => near(p, cell)) && !taken.some((t) => near(t, cell))) picked.push(cell);
+    }
+    return picked;
+  };
+  const best = pick(ranked, []);
+  // Never list the same place as both best and worst
+  const worst = pick([...ranked].reverse(), best);
+  const values = ranked.map(value);
+  return {
+    ranked,
+    best,
+    worst,
+    excluded,
+    min: values.length > 0 ? values[values.length - 1] : 0,
+    max: values.length > 0 ? values[0] : 0,
+    mean: values.length > 0 ? values.reduce((sum, v) => sum + v, 0) / values.length : 0,
+  };
+}
