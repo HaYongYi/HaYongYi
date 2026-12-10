@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { metersToLonLat } from '@/lib/geo';
 import {
   VIEW_INDICATORS,
+  barScale,
   cellValue,
   type GridPlan,
   type ViewCell,
@@ -74,6 +75,10 @@ interface ViewGridPanelProps {
   indicator: ViewIndicator;
   display: ViewGridDisplay;
   onDisplay: (display: ViewGridDisplay) => void;
+  /** Step counts on offer for the bar chart, and the one in use */
+  stepChoices: number[];
+  steps: number;
+  onSteps: (steps: number) => void;
   progress: ViewGridProgress | null;
   result: ViewGridResult | null;
   rankings: ViewRankings | null;
@@ -170,6 +175,9 @@ export default function ViewGridPanel({
   indicator,
   display,
   onDisplay,
+  stepChoices,
+  steps,
+  onSteps,
   progress,
   result,
   rankings,
@@ -199,6 +207,9 @@ export default function ViewGridPanel({
   };
 
   const ranking = rankings ? rankings[indicator] : null;
+  // What one block of the bar chart is worth, in the indicator's unit
+  const blockStep = barScale(indicator, ranking?.max ?? 0, steps).step;
+  const blockLabel = `${Number(blockStep.toFixed(2))}${VIEW_INDICATORS.find((i) => i.key === indicator)?.unit ?? ''}`;
   const meta = VIEW_INDICATORS.find((i) => i.key === indicator) ?? VIEW_INDICATORS[0];
   const digits = indicator === 'ridgeView' ? 2 : 0;
   const format = (value: number) => `${value.toFixed(digits)}${meta.unit}`;
@@ -342,9 +353,27 @@ export default function ViewGridPanel({
               </button>
             </div>
           </div>
+          {display === 'bars' && (
+            <div className="view-grid-field">
+              <span>단계</span>
+              <div className="view-grid-choices">
+                {stepChoices.map((count) => (
+                  <button
+                    key={count}
+                    type="button"
+                    className={count === steps ? 'active' : undefined}
+                    aria-pressed={count === steps}
+                    onClick={() => onSteps(count)}
+                  >
+                    {count}단계
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           <p className="view-grid-note">
             {display === 'bars'
-              ? '건물 지붕 위에 띄운 막대의 높이와 색이 값입니다. 막대를 누르면 그 칸의 스카이라인을 분석합니다.'
+              ? `건물 위에 띄운 반투명 막대입니다. 블록 한 개가 ${blockLabel}이고, 값이 0이면 판만 남습니다. 막대를 누르면 그 칸의 스카이라인을 분석합니다.`
               : '지면에 칸마다 색을 칠합니다. 건물을 켜면 가려질 수 있습니다.'}
           </p>
           <div className="view-grid-ramp" aria-hidden="true">

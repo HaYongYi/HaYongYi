@@ -198,6 +198,31 @@ export function cellValue(cell: ViewCell, indicator: ViewIndicator): number | nu
   return cell.ridgeVisibility === null ? null : cell.ridgeVisibility * 100;
 }
 
+export interface BarScale {
+  /** Value one block of a bar stands for, in the indicator's display unit */
+  step: number;
+  steps: number;
+}
+
+const NICE_STEPS = [0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 4, 5, 10, 20, 25, 50];
+
+/**
+ * The scale of the stepped bar chart: how much one block is worth. Percentages run from 0 to
+ * 100; the ridge view runs from 0 to its largest value, with the block rounded up to a round
+ * number so the blocks can be counted.
+ */
+export function barScale(indicator: ViewIndicator, max: number, steps: number): BarScale {
+  if (indicator !== 'ridgeView') return { step: 100 / steps, steps };
+  const needed = max / steps;
+  return { step: NICE_STEPS.find((s) => s >= needed - 1e-9) ?? Math.ceil(needed), steps };
+}
+
+/** Number of blocks a value fills: none at zero, one for anything up to the first step. */
+export function barBlocks(value: number | null, scale: BarScale): number {
+  if (value === null || value <= 0) return 0;
+  return Math.min(scale.steps, Math.ceil(value / scale.step - 1e-9));
+}
+
 export interface ViewRanking {
   /** Cells with a value, best first */
   ranked: ViewCell[];
