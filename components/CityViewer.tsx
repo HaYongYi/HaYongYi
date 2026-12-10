@@ -37,6 +37,7 @@ import ViewGridPanel, {
   VIEW_EMPTY_COLOR,
   VIEW_RAMP,
   VIEW_WORST_COLOR,
+  type ViewGridDisplay,
   type ViewGridProgress,
   type ViewGridResult,
 } from '@/components/ViewGridPanel';
@@ -136,7 +137,13 @@ interface ViewGridView {
   result: ViewGridResult;
   indicator: ViewIndicator;
   ranking: ViewRanking;
+  display: ViewGridDisplay;
 }
+/** Shade of each box face (+x, −x, top, bottom, +z, −z), so unlit bars still read as solids. */
+const BAR_FACE_SHADE = [0.8, 0.8, 1, 0.5, 0.64, 0.64];
+/** Tallest bar as a share of the model's span, and the gap left between neighbouring bars. */
+const BAR_MAX_HEIGHT = 0.05;
+const BAR_FILL = 0.88;
 
 type Bounds = { minX: number; maxX: number; minZ: number; maxZ: number };
 type BuildingMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
@@ -628,6 +635,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   const gridMargins = VIEW_GRID_MARGINS.filter((m) => m * 2 <= shortSide * VIEW_GRID_MARGIN_SHARE);
   const [gridMarginChoice, setGridMarginChoice] = useState<number | null>(null);
   const gridMargin = gridMarginChoice ?? Math.max(0, ...gridMargins);
+  // Tiles on the ground, or a bar chart floating above the roofs where buildings would hide them
+  const [gridDisplay, setGridDisplay] = useState<ViewGridDisplay>('bars');
   // The three indicators side by side; opens by itself when a run finishes
   const [compareOpen, setCompareOpen] = useState(false);
   // A run in progress: set to start, cleared when it finishes or is stopped
@@ -777,13 +786,20 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   }, []);
   useEffect(() => {
     gridViewRef.current =
-      gridOpen && gridResult && gridRanking ? { result: gridResult, indicator: gridIndicator, ranking: gridRanking } : null;
+      gridOpen && gridResult && gridRanking
+        ? { result: gridResult, indicator: gridIndicator, ranking: gridRanking, display: gridDisplay }
+        : null;
     viewRef.current?.applyViewGrid(gridViewRef.current);
-  }, [gridOpen, gridResult, gridRanking, gridIndicator]);
+  }, [gridOpen, gridResult, gridRanking, gridIndicator, gridDisplay]);
   const stopGrid = () => {
     setGridRun(null);
     setGridProgress(null);
   };
+  // Read by the scene's click handler, which outlives a render
+  const showCellRef = useRef<(cell: ViewCell) => void>(() => {});
+  useEffect(() => {
+    showCellRef.current = showCell;
+  });
   const showCell = (cell: ViewCell) => {
     if (!cell.point) return;
     setViewpointMode(false);
@@ -1386,10 +1402,32 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       sprite.renderOrder = 20;
       return sprite;
     };
+    // Bar chart: one box per cell above the tallest roof, its height and colour both showing the value
+    let roofTop = 0;
+    for (const b of buildings) {
+      if (!b.underground) roofTop = Math.max(roofTop, elevationAt(elevation, b.x, b.z) + b.height);
+    }
+    const barBase = roofTop + span * 0.01 + 20;
+    const barGeometry = new THREE.BoxGeometry(1, 1, 1);
+    barGeometry.translate(0, 0.5, 0);
+    const barShades: number[] = [];
+    for (const shade of BAR_FACE_SHADE) {
+      for (let v = 0; v < 4; v++) barShades.push(shade, shade, shade);
+    }
+    barGeometry.setAttribute('color', new THREE.Float32BufferAttribute(barShades, 3));
+    const barMaterial = new THREE.MeshBasicMaterial({ vertexColors: true });
+    const dropMaterial = new THREE.LineBasicMaterial({ color: '#1c2430', transparent: true, opacity: 0.55 });
+    // The bars on screen and the cell behind each, so a click on a bar finds its cell
+    let bars: THREE.InstancedMesh | null = null;
+    let barCells: ViewCell[] = [];
     const clearViewGrid = () => {
       for (const child of viewGridGroup.children) {
-        if (child instanceof THREE.Mesh) child.geometry.dispose();
+        // The bar chart shares one box geometry, which outlives a redraw
+        if (child instanceof THREE.InstancedMesh) child.dispose();
+        else if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments) child.geometry.dispose();
       }
+      bars = null;
+      barCells = [];
       viewGridGroup.clear();
       for (const texture of badgeParts.textures) texture.dispose();
       for (const material of badgeParts.materials) material.dispose();
@@ -1404,6 +1442,59 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       const ramp = VIEW_RAMP.map((hex) => new THREE.Color(hex));
       const empty = new THREE.Color(VIEW_EMPTY_COLOR);
       const color = new THREE.Color();
+      if (view.display === 'bars') {
+        const shown = cells.filter((cell) => cell.point && !view.ranking.excluded.has(cell));
+        const floor = Math.max(plan.cellSize * 0.04, 2);
+        const tallest = span * BAR_MAX_HEIGHT;
+        const heightOf = (cell: ViewCell) => {
+          const value = cellValue(cell, view.indicator);
+          if (value === null) return floor;
+          return floor + (max > min ? (value - min) / (max - min) : 1) * tallest;
+        };
+        const mesh = new THREE.InstancedMesh(barGeometry, barMaterial, Math.max(shown.length, 1));
+        mesh.count = shown.length;
+        const matrix = new THREE.Matrix4();
+        const side = plan.cellSize * BAR_FILL;
+        shown.forEach((cell, i) => {
+          const value = cellValue(cell, view.indicator);
+          if (value === null) {
+            color.copy(empty);
+          } else {
+            const t = max > min ? ((value - min) / (max - min)) * (ramp.length - 1) : ramp.length - 1;
+            const k = Math.min(Math.floor(t), ramp.length - 2);
+            color.copy(ramp[k]).lerp(ramp[k + 1], t - k);
+          }
+          matrix.makeScale(side, heightOf(cell), side).setPosition(cell.cx, barBase, cell.cz);
+          mesh.setMatrixAt(i, matrix);
+          mesh.setColorAt(i, color);
+        });
+        mesh.instanceMatrix.needsUpdate = true;
+        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+        mesh.computeBoundingSphere();
+        viewGridGroup.add(mesh);
+        bars = mesh;
+        barCells = shown;
+
+        // Numbered badges sit on their bars, each tied to its place on the ground by a drop line
+        const drops: number[] = [];
+        const markBar = (cell: ViewCell, rank: number, fill: string) => {
+          if (!cell.point) return;
+          const top = barBase + heightOf(cell);
+          const sprite = badge(String(rank), fill);
+          sprite.position.set(cell.cx, top, cell.cz);
+          viewGridGroup.add(sprite);
+          const [x, z] = cell.point;
+          drops.push(cell.cx, barBase, cell.cz, x, elevationAt(elevation, x, z), z);
+        };
+        view.ranking.worst.forEach((cell, i) => markBar(cell, i + 1, VIEW_WORST_COLOR));
+        view.ranking.best.forEach((cell, i) => markBar(cell, i + 1, VIEW_BEST_COLOR));
+        if (drops.length > 0) {
+          const geometry = new THREE.BufferGeometry();
+          geometry.setAttribute('position', new THREE.Float32BufferAttribute(drops, 3));
+          viewGridGroup.add(new THREE.LineSegments(geometry, dropMaterial));
+        }
+        return;
+      }
       // Tiles are split into smaller quads so they follow the ground, with a thin gap between cells
       const parts = Math.min(8, Math.max(1, Math.ceil(plan.cellSize / 45)));
       const inset = Math.min(2, plan.cellSize * 0.03);
@@ -1566,6 +1657,19 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
         if (point) setViewpoint(point);
         return;
       }
+      // A click on a bar of the view grid opens the skyline of that cell
+      if (bars) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+        pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointer, camera);
+        const bar = raycaster.intersectObject(bars, false)[0];
+        const cell = bar?.instanceId !== undefined ? barCells[bar.instanceId] : undefined;
+        if (cell) {
+          showCellRef.current(cell);
+          return;
+        }
+      }
       const hit = pick(event);
       const previous = picked;
       picked = hit;
@@ -1668,6 +1772,9 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       limitMaterial.dispose();
       clearViewGrid();
       viewGridMaterial.dispose();
+      barGeometry.dispose();
+      barMaterial.dispose();
+      dropMaterial.dispose();
       routeGeometry?.dispose();
       routeMaterial.dispose();
       for (const geometry of basementGeometries) geometry.dispose();
@@ -1761,6 +1868,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           cellSize={cellSize}
           eyeHeight={eyeHeight}
           indicator={gridIndicator}
+          display={gridDisplay}
+          onDisplay={setGridDisplay}
           progress={gridProgress}
           result={gridResult}
           rankings={gridRankings}

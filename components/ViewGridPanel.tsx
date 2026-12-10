@@ -50,6 +50,9 @@ export interface ViewGridResult {
 /** One ranking per indicator, all over the same cells. */
 export type ViewRankings = Record<ViewIndicator, ViewRanking>;
 
+/** How the cells are drawn: tiles on the ground, or a bar chart floating above the roofs. */
+export type ViewGridDisplay = 'ground' | 'bars';
+
 export interface ViewGridProgress {
   done: number;
   total: number;
@@ -69,6 +72,8 @@ interface ViewGridPanelProps {
   margin: number;
   eyeHeight: number;
   indicator: ViewIndicator;
+  display: ViewGridDisplay;
+  onDisplay: (display: ViewGridDisplay) => void;
   progress: ViewGridProgress | null;
   result: ViewGridResult | null;
   rankings: ViewRankings | null;
@@ -163,6 +168,8 @@ export default function ViewGridPanel({
   margin,
   eyeHeight,
   indicator,
+  display,
+  onDisplay,
   progress,
   result,
   rankings,
@@ -314,6 +321,32 @@ export default function ViewGridPanel({
             </select>
           </div>
           <p className="view-grid-note">{meta.hint}</p>
+          <div className="view-grid-field">
+            <span>표시</span>
+            <div className="view-grid-choices">
+              <button
+                type="button"
+                className={display === 'bars' ? 'active' : undefined}
+                aria-pressed={display === 'bars'}
+                onClick={() => onDisplay('bars')}
+              >
+                3D 막대
+              </button>
+              <button
+                type="button"
+                className={display === 'ground' ? 'active' : undefined}
+                aria-pressed={display === 'ground'}
+                onClick={() => onDisplay('ground')}
+              >
+                바닥
+              </button>
+            </div>
+          </div>
+          <p className="view-grid-note">
+            {display === 'bars'
+              ? '건물 지붕 위에 띄운 막대의 높이와 색이 값입니다. 막대를 누르면 그 칸의 스카이라인을 분석합니다.'
+              : '지면에 칸마다 색을 칠합니다. 건물을 켜면 가려질 수 있습니다.'}
+          </p>
           <div className="view-grid-ramp" aria-hidden="true">
             <span>{format(ranking.min)}</span>
             <i style={{ background: `linear-gradient(to right, ${VIEW_RAMP.join(', ')})` }} />
