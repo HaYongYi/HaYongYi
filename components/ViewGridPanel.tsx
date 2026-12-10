@@ -415,7 +415,7 @@ export default function ViewGridPanel({
           </p>
           <p className="view-grid-note">
             모델 밖에는 건물이 없어 가장자리 칸의 조망은 실제보다 좋게 나오므로 순위와 지도에서 뺍니다. 아래 목록은
-            서로 3칸 이상 떨어진 곳만 싣습니다.
+            서로 300 m 이상(최소 3칸) 떨어진 곳만 싣습니다.
           </p>
 
           {ranking.ranked.length === 0 ? (

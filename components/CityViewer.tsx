@@ -124,6 +124,8 @@ const VIEW_GRID_MAX_CELLS = 20000;
 const VIEW_GRID_DEFAULT_CELLS = 400;
 /** Time (ms) spent on cells before the browser gets a turn to draw and take input. */
 const VIEW_GRID_SLICE = 32;
+/** Distance (m) kept between the places listed as best or worst, so fine grids do not list neighbours. */
+const VIEW_GRID_PLACE_GAP = 300;
 /** Browser storage key of the last finished run. The suffix changes with the analysis method. */
 const VIEW_GRID_STORE = 'view-grid-result:v2';
 /**
@@ -782,7 +784,9 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
         bounds.maxX - cell.cx < gridMargin ||
         cell.cz - bounds.minZ < gridMargin ||
         bounds.maxZ - cell.cz < gridMargin);
-    const rank = (indicator: ViewIndicator) => rankCells(gridResult.cells, indicator, { exclude });
+    // Listed places stay a set distance apart whatever the cell size, and never closer than three cells
+    const separation = Math.max(3, Math.ceil(VIEW_GRID_PLACE_GAP / gridResult.plan.cellSize));
+    const rank = (indicator: ViewIndicator) => rankCells(gridResult.cells, indicator, { exclude, separation });
     return { ridgeView: rank('ridgeView'), ridgeVisibility: rank('ridgeVisibility'), skyOpenness: rank('skyOpenness') };
   }, [gridResult, gridMargin, bounds]);
   const gridRanking = gridRankings ? gridRankings[gridIndicator] : null;

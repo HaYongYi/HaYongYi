@@ -301,7 +301,7 @@ export default function ViewGridCompare({ result, rankings, bounds, roads, margi
           </text>
           {VIEW_INDICATORS.map(column)}
           <text x={GAP} y={HEIGHT - 22} fontSize={12} fill={MUTED}>
-            칸의 값은 칸 안의 한 지점(건물 밖)에서 잰 값이다. 목록은 서로 3칸 이상 떨어진 곳만 싣는다. 색 척도는 지표마다
+            칸의 값은 칸 안의 한 지점(건물 밖)에서 잰 값이다. 목록은 서로 300 m 이상(최소 3칸) 떨어진 곳만 싣는다. 색 척도는 지표마다
             따로 맞췄다(어두울수록 나쁨, 밝을수록 좋음). 회색 칸은 능선이 보이지 않아 값이 없는 곳이다.
           </text>
         </svg>
