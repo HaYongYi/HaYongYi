@@ -118,7 +118,8 @@ const VIEW_GRID_Y = 0.6;
 /** Cell sizes (m) on offer; only those giving a workable number of cells are shown. */
 const VIEW_GRID_SIZES = [25, 50, 100, 250, 500, 1000];
 const VIEW_GRID_MIN_CELLS = 4;
-const VIEW_GRID_MAX_CELLS = 5000;
+// Large enough for 50 m cells over central Seoul (about 15,000); the run happens in a worker
+const VIEW_GRID_MAX_CELLS = 20000;
 /** The default cell size is the finest one that stays at or under this many cells. */
 const VIEW_GRID_DEFAULT_CELLS = 400;
 /** Time (ms) spent on cells before the browser gets a turn to draw and take input. */
@@ -691,7 +692,10 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       setGridRun(null);
       // Kept in the browser too, so a reload does not lose a long run
       try {
-        localStorage.setItem(VIEW_GRID_STORE, JSON.stringify({ signature: gridSignature, result }));
+        // Three decimals are plenty for metres, degrees and shares, and keep a fine grid within the quota
+        const rounded = (_key: string, value: unknown) =>
+          typeof value === 'number' ? Math.round(value * 1000) / 1000 : value;
+        localStorage.setItem(VIEW_GRID_STORE, JSON.stringify({ signature: gridSignature, result }, rounded));
       } catch {
         // Storage is full or blocked; the result is still on screen
       }

@@ -36,6 +36,8 @@ export function rampColor(t: number): string {
     .join('')}`;
 }
 
+/** Above this many cells a run takes minutes rather than seconds, and the panel says so. */
+const LONG_RUN_CELLS = 5000;
 const MIN_EYE_HEIGHT = 0.5;
 const MAX_EYE_HEIGHT = 500;
 
@@ -305,7 +307,9 @@ export default function ViewGridPanel({
           <button type="button" className="primary" onClick={onRun}>
             {result ? '다시 분석' : '분석 실행'}
           </button>
-          <span>{cellCount.toLocaleString()} 칸</span>
+          <span>
+            {cellCount.toLocaleString()} 칸{cellCount > LONG_RUN_CELLS && ' · 몇 분 걸릴 수 있습니다'}
+          </span>
         </div>
       )}
 
