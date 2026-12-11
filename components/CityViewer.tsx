@@ -37,13 +37,14 @@ import {
   FLAT_MAX_RELIEF,
   coverageLookup,
   isBuiltUp,
-  roadDistanceLookup,
+  landmarkLookup,
+  roadLookup,
   planGrid,
   rankCells,
   terrainRelief,
   type CellSetting,
   type ExcludeReason,
-  type ViewArea,
+  type ViewScope,
   type GridPlan,
   type ViewCell,
   type ViewIndicator,
@@ -672,7 +673,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   const [gridDisplay, setGridDisplay] = useState<ViewGridDisplay>('bars');
   const [gridSteps, setGridSteps] = useState(BAR_STEPS[0]);
   // Which cells are ranked: all, flat ground only, or flat ground that is built up
-  const [gridArea, setGridArea] = useState<ViewArea>('all');
+  const [gridScope, setGridScope] = useState<ViewScope>({ maxRelief: null, builtOnly: false });
   // The three indicators side by side; opens by itself when a run finishes
   const [compareOpen, setCompareOpen] = useState(false);
   // A run in progress: set to start, cleared when it finishes or is stopped
@@ -810,14 +811,18 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     const settings = new Map<ViewCell, CellSetting>();
     if (!gridShown) return settings;
     const coverageAt = coverageLookup(buildings);
-    const roadAt = roadDistanceLookup(roads);
+    const roadAt = roadLookup(roads);
+    const landmarkAt = landmarkLookup(buildings);
     for (const cell of gridShown.cells) {
       if (!cell.point) continue;
       const [x, z] = cell.point;
+      const road = roadAt(x, z);
       settings.set(cell, {
         relief: terrainRelief(elevation ?? null, x, z),
         coverage: coverageAt(x, z),
-        road: roadAt(x, z),
+        road: road.distance,
+        roadName: road.name,
+        landmark: landmarkAt(x, z),
       });
     }
     return settings;
@@ -836,18 +841,18 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
         return 'edge';
       }
       const setting = gridSettings.get(cell);
-      if (gridArea === 'all' || !setting) return null;
-      // Flat ground only: foothill cells would otherwise take every place on the list
-      if (setting.relief > FLAT_MAX_RELIEF) return 'slope';
-      // Built-up ground only: palace grounds and parks are open for lack of buildings, not by design
-      if (gridArea === 'built' && !isBuiltUp(setting)) return 'open';
+      if (!setting) return null;
+      // A relief limit keeps foothill cells out, which would otherwise take every place on the list
+      if (gridScope.maxRelief !== null && setting.relief > gridScope.maxRelief) return 'slope';
+      // Built-up ground only: no palace grounds, parks or bare mountainside
+      if (gridScope.builtOnly && !isBuiltUp(setting)) return 'open';
       return null;
     };
     // Listed places stay a set distance apart whatever the cell size, and never closer than three cells
     const separation = Math.max(3, Math.ceil(VIEW_GRID_PLACE_GAP / gridShown.plan.cellSize));
     const rank = (indicator: ViewIndicator) => rankCells(gridShown.cells, indicator, { exclude, separation });
     return { ridgeView: rank('ridgeView'), ridgeVisibility: rank('ridgeVisibility'), skyOpenness: rank('skyOpenness') };
-  }, [gridShown, gridMargin, bounds, gridArea, gridSettings]);
+  }, [gridShown, gridMargin, bounds, gridScope, gridSettings]);
   const gridRanking = gridRankings ? gridRankings[gridIndicator] : null;
   // The CSV of a finished run is saved once its rankings exist
   useEffect(() => {
@@ -1976,8 +1981,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           margins={gridMargins}
           margin={gridMargin}
           onMargin={setGridMarginChoice}
-          area={gridArea}
-          onArea={setGridArea}
+          scope={gridScope}
+          onScope={setGridScope}
           settings={gridSettings}
           onCellSize={setGridCellSize}
           onEyeHeight={setEyeHeight}
@@ -2001,7 +2006,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           bounds={bounds}
           roads={roads}
           margin={gridMargin}
-          area={gridArea}
+          scope={gridScope}
+          settings={gridSettings}
           onPick={(cell) => {
             setCompareOpen(false);
             showCell(cell);

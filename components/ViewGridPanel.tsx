@@ -8,14 +8,16 @@ import {
   FLAT_MAX_RELIEF,
   FLAT_RADIUS,
   ROAD_NEAR,
+  RELIEF_LIMITS,
   VIEW_INDICATORS,
   barScale,
   indicatorHint,
+  placeLabel,
   cellValue,
   type CellSetting,
   type ExcludeReason,
   type GridPlan,
-  type ViewArea,
+  type ViewScope,
   type ViewCell,
   type ViewIndicator,
   type ViewRanking,
@@ -83,8 +85,8 @@ interface ViewGridPanelProps {
   margins: number[];
   margin: number;
   /** Which cells are ranked, and what surrounds each one (for the CSV) */
-  area: ViewArea;
-  onArea: (area: ViewArea) => void;
+  scope: ViewScope;
+  onScope: (scope: ViewScope) => void;
   settings: Map<ViewCell, CellSetting>;
   eyeHeight: number;
   indicator: ViewIndicator;
@@ -121,13 +123,8 @@ const km = (meters: number) => (meters / 1000).toFixed(1);
 const EXCLUDE_LABELS: Record<ExcludeReason, string> = {
   edge: '가장자리 제외',
   slope: '산자락 제외',
-  open: '빈 땅 제외',
+  open: '빈 땅·산지 제외',
 };
-const AREA_CHOICES: { key: ViewArea; label: string }[] = [
-  { key: 'all', label: '전체' },
-  { key: 'flat', label: '평지만' },
-  { key: 'built', label: '시가지만' },
-];
 
 /** One row per cell with every measure, and the cell's rank under each indicator. */
 function toCsv(
@@ -160,6 +157,8 @@ function toCsv(
     `지형 기복 ${FLAT_RADIUS} m(m)`,
     `주변 건폐율 ${BUILT_RADIUS} m(%)`,
     '도로까지 거리(m)',
+    '가까운 도로',
+    '가까운 건물',
     // Every cone width side by side, for checking how much the results depend on it
     ...VIEW_WIDTHS.flatMap((w) => [`능선 조망 시야 ${w}°(°)`, `최적 방향 시야 ${w}°(°)`]),
     ...VIEW_INDICATORS.map((i) => `순위: ${i.label}`),
@@ -192,6 +191,8 @@ function toCsv(
           setting ? setting.relief.toFixed(0) : '',
           setting ? (setting.coverage * 100).toFixed(0) : '',
           setting && Number.isFinite(setting.road) ? setting.road.toFixed(0) : '',
+          setting?.roadName ?? '',
+          setting?.landmark ?? '',
           ...VIEW_WIDTHS.flatMap((w) => {
             const at = cell.widths?.[w];
             return at ? [at[0].toFixed(2), at[1] === null ? '' : at[1].toFixed(0)] : ['', ''];
@@ -202,7 +203,7 @@ function toCsv(
       : [
           result.eyeHeight,
           viewWidth,
-          ...Array(11 + VIEW_WIDTHS.length * 2).fill(''),
+          ...Array(13 + VIEW_WIDTHS.length * 2).fill(''),
           ...ranks.map(() => ''),
           '건물로 덮임',
         ];
@@ -236,8 +237,8 @@ export default function ViewGridPanel({
   cellSize,
   margins,
   margin,
-  area,
-  onArea,
+  scope,
+  onScope,
   settings,
   eyeHeight,
   indicator,
@@ -299,6 +300,7 @@ export default function ViewGridPanel({
         <span className={`view-grid-rank ${kind}`}>{i + 1}</span>
         <span className="view-grid-value">{format(cellValue(cell, indicator) ?? 0)}</span>
         <span className="view-grid-where">
+          {placeLabel(settings.get(cell)) && <b className="view-grid-place">{placeLabel(settings.get(cell))}</b>}
           {cell.direction === null
             ? '능선 없음'
             : cell.ridgeView === 0
@@ -504,24 +506,41 @@ export default function ViewGridPanel({
           <div className="view-grid-field">
             <span>대상</span>
             <div className="view-grid-choices">
-              {AREA_CHOICES.map((choice) => (
+              {[false, true].map((builtOnly) => (
                 <button
-                  key={choice.key}
+                  key={String(builtOnly)}
                   type="button"
-                  className={choice.key === area ? 'active' : undefined}
-                  aria-pressed={choice.key === area}
-                  onClick={() => onArea(choice.key)}
+                  className={scope.builtOnly === builtOnly ? 'active' : undefined}
+                  aria-pressed={scope.builtOnly === builtOnly}
+                  onClick={() => onScope({ ...scope, builtOnly })}
                 >
-                  {choice.label}
+                  {builtOnly ? '시가지만' : '전체'}
                 </button>
               ))}
             </div>
           </div>
-          {area !== 'all' && (
+          <div className="view-grid-field">
+            <span>경사</span>
+            <div className="view-grid-choices">
+              {RELIEF_LIMITS.map((limit) => (
+                <button
+                  key={String(limit)}
+                  type="button"
+                  className={scope.maxRelief === limit ? 'active' : undefined}
+                  aria-pressed={scope.maxRelief === limit}
+                  onClick={() => onScope({ ...scope, maxRelief: limit })}
+                >
+                  {limit === null ? '제한 없음' : limit === FLAT_MAX_RELIEF ? `평지(${limit} m)` : `완경사(${limit} m)`}
+                </button>
+              ))}
+            </div>
+          </div>
+          {(scope.builtOnly || scope.maxRelief !== null) && (
             <p className="view-grid-note">
-              반경 {FLAT_RADIUS} m 안의 지형 기복이 {FLAT_MAX_RELIEF} m 이하인 칸만 비교합니다(산자락 제외).
-              {area === 'built' &&
-                ` 그중에서도 반경 ${BUILT_RADIUS} m 안 건폐율이 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상이거나 도로 중심선에서 ${ROAD_NEAR} m 안에 있는 칸만 남깁니다(궁궐·공원 내부 같은 빈 땅 제외).`}{' '}
+              {scope.maxRelief !== null &&
+                `반경 ${FLAT_RADIUS} m 안의 지형 기복이 ${scope.maxRelief} m 이하인 칸만 비교합니다(산자락 제외). `}
+              {scope.builtOnly &&
+                `시가지는 반경 ${BUILT_RADIUS} m 안 건폐율이 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상이거나, 평지에서 도로 중심선 ${ROAD_NEAR} m 안에 있는 칸입니다(궁궐·공원 내부와 산지 제외). `}
               색과 막대도 이 범위에 맞춰집니다.
             </p>
           )}
@@ -529,7 +548,7 @@ export default function ViewGridPanel({
             전체 {result.cells.length.toLocaleString()}칸
             {edgeCount > 0 && ` · 가장자리 제외 ${edgeCount.toLocaleString()}칸`}
             {slopeCount > 0 && ` · 산자락 제외 ${slopeCount.toLocaleString()}칸`}
-            {openCount > 0 && ` · 빈 땅 제외 ${openCount.toLocaleString()}칸`} · 설 수 있는 곳{' '}
+            {openCount > 0 && ` · 빈 땅·산지 제외 ${openCount.toLocaleString()}칸`} · 설 수 있는 곳{' '}
             {standing.toLocaleString()}칸 · 평균 {format(ranking.mean)}
           </p>
           <p className="view-grid-note">

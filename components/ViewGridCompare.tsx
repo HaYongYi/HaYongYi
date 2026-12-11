@@ -5,14 +5,15 @@ import type { Road } from '@/lib/types';
 import {
   BUILT_MIN_COVERAGE,
   BUILT_RADIUS,
-  FLAT_MAX_RELIEF,
   FLAT_RADIUS,
   ROAD_NEAR,
   VIEW_INDICATORS,
   cellValue,
   indicatorHint,
+  placeLabel,
   type GridBounds,
-  type ViewArea,
+  type CellSetting,
+  type ViewScope,
   type ViewCell,
   type ViewRanking,
 } from '@/lib/view-grid';
@@ -36,8 +37,9 @@ interface ViewGridCompareProps {
   roads: Road[];
   /** Edge margin (m) left out of the rankings */
   margin: number;
-  /** Which cells were ranked */
-  area: ViewArea;
+  /** Which cells were ranked, and what surrounds each one (for the place names) */
+  scope: ViewScope;
+  settings: Map<ViewCell, CellSetting>;
   /** Width of the cone of vision (deg) the ridge view was read at */
   viewWidth: number;
   onPick: (cell: ViewCell) => void;
@@ -56,6 +58,9 @@ const INK = '#1f2933';
 const MUTED = '#5d6b7a';
 const EXPORT_SCALE = 2;
 const LABEL_SIZE = 11;
+/** Height of one list row, with the place name under the value, and the longest place name shown. */
+const LIST_PITCH = 36;
+const PLACE_CHARS = 19;
 const BADGE_RADIUS = 10;
 
 /** The three indicators side by side: a map, its scale, and the best and worst places of each. */
@@ -65,7 +70,8 @@ export default function ViewGridCompare({
   bounds,
   roads,
   margin,
-  area,
+  scope,
+  settings,
   viewWidth,
   onPick,
   onClose,
@@ -168,6 +174,11 @@ export default function ViewGridCompare({
       const names = cell.targets.length > 0 ? ` ${cell.targets.slice(0, 2).join('·')}` : '';
       return `${compassName(cell.direction)} ${cell.direction.toFixed(0)}°${names}`;
     };
+    // Where the place is: its road and nearest named building, cut to fit half a column
+    const place = (cell: ViewCell) => {
+      const label = placeLabel(settings.get(cell));
+      return label.length > PLACE_CHARS ? `${label.slice(0, PLACE_CHARS - 1)}…` : label;
+    };
     const list = (title: string, items: ViewCell[], fill: string, x: number) => (
       <g transform={`translate(${x} ${listTop})`}>
         <text fontSize={14} fontWeight={700} fill={INK}>
@@ -176,7 +187,7 @@ export default function ViewGridCompare({
         {items.map((cell, i) => (
           <g
             key={`${cell.col}-${cell.row}`}
-            transform={`translate(0 ${24 + i * 24})`}
+            transform={`translate(0 ${24 + i * LIST_PITCH})`}
             onClick={() => onPick(cell)}
             style={{ cursor: 'pointer' }}
           >
@@ -189,6 +200,9 @@ export default function ViewGridCompare({
             </text>
             <text x={84} y={0} fontSize={12} fill={MUTED}>
               {where(cell)}
+            </text>
+            <text x={24} y={15} fontSize={11} fill={INK}>
+              {place(cell)}
             </text>
           </g>
         ))}
@@ -324,9 +338,9 @@ export default function ViewGridCompare({
           </text>
           <text x={GAP} y={70} fontSize={13} fill={MUTED}>
             격자 {plan.cellSize} m · 눈높이 {result.eyeHeight} m · 시야 {viewWidth}° · 가장자리 {margin} m 제외
-            {area === 'flat' && ` · 평지만(반경 ${FLAT_RADIUS} m 기복 ${FLAT_MAX_RELIEF} m 이하)`}
-            {area === 'built' &&
-              ` · 시가지만(기복 ${FLAT_MAX_RELIEF} m 이하, 반경 ${BUILT_RADIUS} m 건폐율 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상 또는 도로 ${ROAD_NEAR} m 이내)`}{' '}
+            {scope.maxRelief !== null && ` · 반경 ${FLAT_RADIUS} m 기복 ${scope.maxRelief} m 이하`}
+            {scope.builtOnly &&
+              ` · 시가지만(반경 ${BUILT_RADIUS} m 건폐율 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상, 또는 평지의 도로 ${ROAD_NEAR} m 이내)`}{' '}
             · 순위 대상{' '}
             {ranked.toLocaleString()}칸 (전체 {cells.length.toLocaleString()}칸)
           </text>

@@ -236,8 +236,18 @@ export function cellValue(cell: ViewCell, indicator: ViewIndicator): number | nu
  */
 export type ExcludeReason = 'edge' | 'slope' | 'open';
 
-/** Which cells a ranking covers: all of them, flat ground, or flat ground that is built up. */
-export type ViewArea = 'all' | 'flat' | 'built';
+/**
+ * Which cells a ranking covers. The two tests are independent: a limit on terrain relief keeps
+ * foothills out, and the built-up test keeps out ground with neither buildings nor a street.
+ */
+export interface ViewScope {
+  /** Largest terrain relief (m) within FLAT_RADIUS a cell may have; null for no limit */
+  maxRelief: number | null;
+  builtOnly: boolean;
+}
+
+/** Relief limits on offer (m): none, gentle slopes, flat ground. */
+export const RELIEF_LIMITS: (number | null)[] = [null, 30, 15];
 
 /** A cell is built up when buildings cover at least this share of the ground within the radius (m). */
 export const BUILT_MIN_COVERAGE = 0.15;
@@ -249,6 +259,9 @@ export interface CellSetting {
   coverage: number;
   /** Distance (m) to the nearest road centreline; Infinity when none is within ROAD_REACH */
   road: number;
+  /** Name of the nearest named road within reach, and of the nearest named building; '' when none */
+  roadName: string;
+  landmark: string;
 }
 
 /** A point this close (m) to a road centreline stands on a street, however empty its surroundings. */
@@ -257,23 +270,35 @@ export const ROAD_NEAR = 40;
 export const ROAD_REACH = 100;
 
 /**
- * True for a cell of the built-up city: enough buildings around it, or a street underfoot.
- * The second test keeps wide avenues and squares, where little of the ground nearby is built on.
+ * True for a cell of the built-up city: enough buildings around it, whatever the slope, or a
+ * street underfoot on flat ground. The second test keeps wide avenues and squares, where
+ * little of the ground nearby is built on; it stops at flat ground so that roads climbing a
+ * mountain do not count as city.
  */
 export function isBuiltUp(setting: CellSetting): boolean {
-  return setting.coverage >= BUILT_MIN_COVERAGE || setting.road <= ROAD_NEAR;
+  return (
+    setting.coverage >= BUILT_MIN_COVERAGE || (setting.relief <= FLAT_MAX_RELIEF && setting.road <= ROAD_NEAR)
+  );
 }
 
-/** Distance from any point to the nearest road centreline, up to ROAD_REACH. */
-export function roadDistanceLookup(roads: Road[]): (x: number, z: number) => number {
-  type Segment = [number, number, number, number];
+export interface RoadFix {
+  /** Distance (m) to the nearest road centreline; Infinity when none is within ROAD_REACH */
+  distance: number;
+  /** Name of the nearest named road within reach, or '' */
+  name: string;
+}
+
+/** The nearest road to any point, up to ROAD_REACH: its distance, and the nearest road that has a name. */
+export function roadLookup(roads: Road[]): (x: number, z: number) => RoadFix {
+  type Segment = [number, number, number, number, string];
   const buckets = new Map<number, Segment[]>();
   const key = (bx: number, bz: number) => bx * 100003 + bz;
   for (const road of roads) {
+    const name = road.name.trim();
     for (let i = 0; i + 1 < road.points.length; i++) {
       const [x1, z1] = road.points[i];
       const [x2, z2] = road.points[i + 1];
-      const segment: Segment = [x1, z1, x2, z2];
+      const segment: Segment = [x1, z1, x2, z2, name];
       // A long segment is filed under every bucket it passes through
       const steps = Math.max(1, Math.ceil(Math.hypot(x2 - x1, z2 - z1) / (ROAD_REACH / 2)));
       let last = NaN;
@@ -294,18 +319,68 @@ export function roadDistanceLookup(roads: Road[]): (x: number, z: number) => num
     const bx = Math.floor(x / ROAD_REACH);
     const bz = Math.floor(z / ROAD_REACH);
     let nearest = Infinity;
+    let named = Infinity;
+    let name = '';
     for (let dx = -1; dx <= 1; dx++) {
       for (let dz = -1; dz <= 1; dz++) {
-        for (const [x1, z1, x2, z2] of buckets.get(key(bx + dx, bz + dz)) ?? []) {
+        for (const [x1, z1, x2, z2, roadName] of buckets.get(key(bx + dx, bz + dz)) ?? []) {
           const lengthSquared = (x2 - x1) ** 2 + (z2 - z1) ** 2;
           const t = lengthSquared > 0 ? Math.min(1, Math.max(0, ((x - x1) * (x2 - x1) + (z - z1) * (z2 - z1)) / lengthSquared)) : 0;
           const distance = Math.hypot(x - (x1 + (x2 - x1) * t), z - (z1 + (z2 - z1) * t));
           if (distance < nearest) nearest = distance;
+          if (roadName && distance < named) {
+            named = distance;
+            name = roadName;
+          }
         }
       }
     }
-    return nearest <= ROAD_REACH ? nearest : Infinity;
+    return { distance: nearest <= ROAD_REACH ? nearest : Infinity, name: named <= ROAD_REACH ? name : '' };
   };
+}
+
+/** Buildings with a real name are searched this far (m) for a landmark to name a place by. */
+export const LANDMARK_REACH = 150;
+
+/**
+ * The nearest named building to any point, within LANDMARK_REACH. Buildings the import could
+ * not name (stored as "Building <id>") are passed over.
+ */
+export function landmarkLookup(buildings: Building[]): (x: number, z: number) => string {
+  const buckets = new Map<number, { x: number; z: number; name: string }[]>();
+  const key = (bx: number, bz: number) => bx * 100003 + bz;
+  for (const b of buildings) {
+    const name = b.name.trim();
+    if (!name || name.startsWith('Building ')) continue;
+    const k = key(Math.floor(b.x / LANDMARK_REACH), Math.floor(b.z / LANDMARK_REACH));
+    const list = buckets.get(k);
+    if (list) list.push({ x: b.x, z: b.z, name });
+    else buckets.set(k, [{ x: b.x, z: b.z, name }]);
+  }
+  return (x, z) => {
+    const bx = Math.floor(x / LANDMARK_REACH);
+    const bz = Math.floor(z / LANDMARK_REACH);
+    let best = LANDMARK_REACH;
+    let name = '';
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        for (const b of buckets.get(key(bx + dx, bz + dz)) ?? []) {
+          const distance = Math.hypot(b.x - x, b.z - z);
+          if (distance <= best) {
+            best = distance;
+            name = b.name;
+          }
+        }
+      }
+    }
+    return name;
+  };
+}
+
+/** A short description of where a cell is: its road, then the nearest named building. */
+export function placeLabel(setting: CellSetting | undefined): string {
+  if (!setting) return '';
+  return [setting.roadName, setting.landmark ? `${setting.landmark} 부근` : ''].filter(Boolean).join(' · ');
 }
 
 function footprintArea(b: Building): number {
