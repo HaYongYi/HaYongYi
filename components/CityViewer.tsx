@@ -24,8 +24,11 @@ import {
   barScale,
   cellValue,
   gridDimensions,
+  FLAT_MAX_RELIEF,
   planGrid,
   rankCells,
+  terrainRelief,
+  type ExcludeReason,
   type GridPlan,
   type ViewCell,
   type ViewIndicator,
@@ -651,6 +654,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   // Tiles on the ground, or a bar chart floating above the roofs where buildings would hide them
   const [gridDisplay, setGridDisplay] = useState<ViewGridDisplay>('bars');
   const [gridSteps, setGridSteps] = useState(BAR_STEPS[0]);
+  // Ranks only cells on flat ground, to find the better places within the city floor
+  const [gridFlatOnly, setGridFlatOnly] = useState(false);
   // The three indicators side by side; opens by itself when a run finishes
   const [compareOpen, setCompareOpen] = useState(false);
   // A run in progress: set to start, cleared when it finishes or is stopped
@@ -778,17 +783,27 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   // Every indicator is ranked over the same cells, so the three results can be shown together
   const gridRankings = useMemo(() => {
     if (!gridResult) return null;
-    const exclude = (cell: ViewCell) =>
-      gridMargin > 0 &&
-      (cell.cx - bounds.minX < gridMargin ||
-        bounds.maxX - cell.cx < gridMargin ||
-        cell.cz - bounds.minZ < gridMargin ||
-        bounds.maxZ - cell.cz < gridMargin);
+    const exclude = (cell: ViewCell): ExcludeReason | null => {
+      if (
+        gridMargin > 0 &&
+        (cell.cx - bounds.minX < gridMargin ||
+          bounds.maxX - cell.cx < gridMargin ||
+          cell.cz - bounds.minZ < gridMargin ||
+          bounds.maxZ - cell.cz < gridMargin)
+      ) {
+        return 'edge';
+      }
+      // Flat ground only: foothill cells would otherwise take every place on the list
+      if (gridFlatOnly && cell.point && terrainRelief(elevation ?? null, cell.point[0], cell.point[1]) > FLAT_MAX_RELIEF) {
+        return 'slope';
+      }
+      return null;
+    };
     // Listed places stay a set distance apart whatever the cell size, and never closer than three cells
     const separation = Math.max(3, Math.ceil(VIEW_GRID_PLACE_GAP / gridResult.plan.cellSize));
     const rank = (indicator: ViewIndicator) => rankCells(gridResult.cells, indicator, { exclude, separation });
     return { ridgeView: rank('ridgeView'), ridgeVisibility: rank('ridgeVisibility'), skyOpenness: rank('skyOpenness') };
-  }, [gridResult, gridMargin, bounds]);
+  }, [gridResult, gridMargin, bounds, gridFlatOnly, elevation]);
   const gridRanking = gridRankings ? gridRankings[gridIndicator] : null;
   // The CSV of a finished run is saved once its rankings exist
   useEffect(() => {
@@ -1913,6 +1928,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           margins={gridMargins}
           margin={gridMargin}
           onMargin={setGridMarginChoice}
+          flatOnly={gridFlatOnly}
+          onFlatOnly={setGridFlatOnly}
           onCellSize={setGridCellSize}
           onEyeHeight={setEyeHeight}
           onIndicator={setGridIndicator}
@@ -1934,6 +1951,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           bounds={bounds}
           roads={roads}
           margin={gridMargin}
+          flatOnly={gridFlatOnly}
           onPick={(cell) => {
             setCompareOpen(false);
             showCell(cell);

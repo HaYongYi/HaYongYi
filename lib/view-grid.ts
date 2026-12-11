@@ -1,4 +1,4 @@
-import type { ElevationGrid } from './elevation';
+import { elevationAt, type ElevationGrid } from './elevation';
 import { analyzeSkyline } from './skyline';
 import type { Building } from './types';
 import { bestSector } from './view-sector';
@@ -198,6 +198,32 @@ export function cellValue(cell: ViewCell, indicator: ViewIndicator): number | nu
   return cell.ridgeVisibility === null ? null : cell.ridgeVisibility * 100;
 }
 
+/** Why a cell is kept out of a ranking: too near the model's edge, or on sloping ground. */
+export type ExcludeReason = 'edge' | 'slope';
+
+/** Ground counts as flat when it rises and falls no more than this (m) within the radius below. */
+export const FLAT_MAX_RELIEF = 15;
+export const FLAT_RADIUS = 300;
+
+/**
+ * Relief around a point: highest minus lowest ground among the point and three rings of
+ * samples out to FLAT_RADIUS. Small on the city floor, large on a foothill.
+ */
+export function terrainRelief(grid: ElevationGrid | null, x: number, z: number): number {
+  let low = elevationAt(grid, x, z);
+  let high = low;
+  for (let ring = 1; ring <= 3; ring++) {
+    const distance = (FLAT_RADIUS * ring) / 3;
+    for (let k = 0; k < 8; k++) {
+      const angle = (k * Math.PI) / 4;
+      const height = elevationAt(grid, x + Math.sin(angle) * distance, z - Math.cos(angle) * distance);
+      if (height < low) low = height;
+      if (height > high) high = height;
+    }
+  }
+  return high - low;
+}
+
 export interface BarScale {
   /** Value one block of a bar stands for, in the indicator's display unit */
   step: number;
@@ -230,7 +256,7 @@ export interface ViewRanking {
   /** Worst first */
   worst: ViewCell[];
   /** Cells left out of the ranking altogether */
-  excluded: Set<ViewCell>;
+  excluded: Map<ViewCell, ExcludeReason>;
   min: number;
   max: number;
   mean: number;
@@ -241,8 +267,8 @@ export interface RankOptions {
   count?: number;
   /** Listed places keep at least this many cells between them, so neighbours do not fill the list */
   separation?: number;
-  /** Cells to leave out, for example those near the edge of the model */
-  exclude?: (cell: ViewCell) => boolean;
+  /** Why a cell is left out of the ranking, or null to keep it */
+  exclude?: (cell: ViewCell) => ExcludeReason | null;
 }
 
 /**
@@ -252,7 +278,13 @@ export interface RankOptions {
  */
 export function rankCells(cells: ViewCell[], indicator: ViewIndicator, options: RankOptions = {}): ViewRanking {
   const { count = 5, separation = 3, exclude } = options;
-  const excluded = new Set(exclude ? cells.filter(exclude) : []);
+  const excluded = new Map<ViewCell, ExcludeReason>();
+  if (exclude) {
+    for (const cell of cells) {
+      const reason = exclude(cell);
+      if (reason) excluded.set(cell, reason);
+    }
+  }
   const value = (c: ViewCell) => cellValue(c, indicator) as number;
   const ranked = cells
     .filter((c) => !excluded.has(c) && cellValue(c, indicator) !== null)

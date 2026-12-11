@@ -2,7 +2,15 @@
 
 import { useMemo, useRef } from 'react';
 import type { Road } from '@/lib/types';
-import { VIEW_INDICATORS, cellValue, type GridBounds, type ViewCell, type ViewRanking } from '@/lib/view-grid';
+import {
+  FLAT_MAX_RELIEF,
+  FLAT_RADIUS,
+  VIEW_INDICATORS,
+  cellValue,
+  type GridBounds,
+  type ViewCell,
+  type ViewRanking,
+} from '@/lib/view-grid';
 import { compassName } from '@/lib/view-sector';
 import { VIEWPOINTS } from '@/lib/viewpoints';
 import {
@@ -23,6 +31,8 @@ interface ViewGridCompareProps {
   roads: Road[];
   /** Edge margin (m) left out of the rankings */
   margin: number;
+  /** Whether only cells on flat ground were ranked */
+  flatOnly: boolean;
   onPick: (cell: ViewCell) => void;
   onClose: () => void;
 }
@@ -42,7 +52,16 @@ const LABEL_SIZE = 11;
 const BADGE_RADIUS = 10;
 
 /** The three indicators side by side: a map, its scale, and the best and worst places of each. */
-export default function ViewGridCompare({ result, rankings, bounds, roads, margin, onPick, onClose }: ViewGridCompareProps) {
+export default function ViewGridCompare({
+  result,
+  rankings,
+  bounds,
+  roads,
+  margin,
+  flatOnly,
+  onPick,
+  onClose,
+}: ViewGridCompareProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const { plan, cells } = result;
 
@@ -296,7 +315,8 @@ export default function ViewGridCompare({ result, rankings, bounds, roads, margi
             조망 격자 분석: 지표별 좋은 곳과 나쁜 곳
           </text>
           <text x={GAP} y={70} fontSize={13} fill={MUTED}>
-            격자 {plan.cellSize} m · 눈높이 {result.eyeHeight} m · 가장자리 {margin} m 제외 · 순위 대상{' '}
+            격자 {plan.cellSize} m · 눈높이 {result.eyeHeight} m · 가장자리 {margin} m 제외
+            {flatOnly && ` · 평지만(반경 ${FLAT_RADIUS} m 기복 ${FLAT_MAX_RELIEF} m 이하)`} · 순위 대상{' '}
             {ranked.toLocaleString()}칸 (전체 {cells.length.toLocaleString()}칸)
           </text>
           {VIEW_INDICATORS.map(column)}

@@ -3,6 +3,8 @@
 import { useEffect, useState } from 'react';
 import { metersToLonLat } from '@/lib/geo';
 import {
+  FLAT_MAX_RELIEF,
+  FLAT_RADIUS,
   VIEW_INDICATORS,
   barScale,
   cellValue,
@@ -73,6 +75,9 @@ interface ViewGridPanelProps {
   /** Edge margins (m) on offer, and the one in use; cells inside the margin are never ranked */
   margins: number[];
   margin: number;
+  /** Whether only cells on flat ground are ranked */
+  flatOnly: boolean;
+  onFlatOnly: (on: boolean) => void;
   eyeHeight: number;
   indicator: ViewIndicator;
   display: ViewGridDisplay;
@@ -130,7 +135,11 @@ function toCsv(result: ViewGridResult, rankings: ViewRankings | null): string {
     const [x, z] = cell.point ?? [cell.cx, cell.cz];
     const [lon, lat] = metersToLonLat(x, z);
     const place = [cell.col + 1, cell.row + 1, lon.toFixed(6), lat.toFixed(6), x.toFixed(1), z.toFixed(1)];
-    const note = [excluded?.has(cell) ? '가장자리 제외' : '', cell.point && cell.ridgeVisibility === null ? '능선 없음' : '']
+    const reason = excluded?.get(cell);
+    const note = [
+      reason === 'edge' ? '가장자리 제외' : reason === 'slope' ? '산자락 제외' : '',
+      cell.point && cell.ridgeVisibility === null ? '능선 없음' : '',
+    ]
       .filter(Boolean)
       .join(' · ');
     const values = cell.point
@@ -173,6 +182,8 @@ export default function ViewGridPanel({
   cellSize,
   margins,
   margin,
+  flatOnly,
+  onFlatOnly,
   eyeHeight,
   indicator,
   display,
@@ -218,6 +229,9 @@ export default function ViewGridPanel({
   const running = progress !== null;
   const cellCount = sizes.find((s) => s.size === cellSize)?.cells ?? 0;
   const standing = result && ranking ? result.cells.filter((c) => c.point && !ranking.excluded.has(c)).length : 0;
+  const reasons = ranking ? [...ranking.excluded.values()] : [];
+  const edgeCount = reasons.filter((r) => r === 'edge').length;
+  const slopeCount = reasons.filter((r) => r === 'slope').length;
   const stale = result !== null && (result.eyeHeight !== eyeHeight || result.plan.cellSize !== cellSize);
 
   const row = (cell: ViewCell, i: number, kind: 'best' | 'worst') => (
@@ -408,9 +422,37 @@ export default function ViewGridPanel({
               </div>
             </div>
           )}
+          <div className="view-grid-field">
+            <span>대상</span>
+            <div className="view-grid-choices">
+              <button
+                type="button"
+                className={!flatOnly ? 'active' : undefined}
+                aria-pressed={!flatOnly}
+                onClick={() => onFlatOnly(false)}
+              >
+                전체
+              </button>
+              <button
+                type="button"
+                className={flatOnly ? 'active' : undefined}
+                aria-pressed={flatOnly}
+                onClick={() => onFlatOnly(true)}
+              >
+                평지만
+              </button>
+            </div>
+          </div>
+          {flatOnly && (
+            <p className="view-grid-note">
+              반경 {FLAT_RADIUS} m 안의 지형 기복이 {FLAT_MAX_RELIEF} m 이하인 칸만 비교합니다. 산자락을 빼고 도심
+              바닥에서 그나마 나은 곳을 찾습니다. 색과 막대도 이 범위에 맞춰집니다.
+            </p>
+          )}
           <p className="view-grid-note">
             전체 {result.cells.length.toLocaleString()}칸
-            {ranking.excluded.size > 0 && ` · 가장자리 제외 ${ranking.excluded.size.toLocaleString()}칸`} · 설 수 있는 곳{' '}
+            {edgeCount > 0 && ` · 가장자리 제외 ${edgeCount.toLocaleString()}칸`}
+            {slopeCount > 0 && ` · 산자락 제외 ${slopeCount.toLocaleString()}칸`} · 설 수 있는 곳{' '}
             {standing.toLocaleString()}칸 · 평균 {format(ranking.mean)}
           </p>
           <p className="view-grid-note">
