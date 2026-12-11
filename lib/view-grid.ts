@@ -198,8 +198,68 @@ export function cellValue(cell: ViewCell, indicator: ViewIndicator): number | nu
   return cell.ridgeVisibility === null ? null : cell.ridgeVisibility * 100;
 }
 
-/** Why a cell is kept out of a ranking: too near the model's edge, or on sloping ground. */
-export type ExcludeReason = 'edge' | 'slope';
+/**
+ * Why a cell is kept out of a ranking: too near the model's edge, on sloping ground, or on
+ * open ground with too few buildings around it to count as part of the built-up city.
+ */
+export type ExcludeReason = 'edge' | 'slope' | 'open';
+
+/** Which cells a ranking covers: all of them, flat ground, or flat ground that is built up. */
+export type ViewArea = 'all' | 'flat' | 'built';
+
+/** A cell is built up when buildings cover at least this share of the ground within the radius (m). */
+export const BUILT_MIN_COVERAGE = 0.15;
+export const BUILT_RADIUS = 150;
+
+/** What surrounds a cell's standing point: terrain relief (m) and building coverage (0–1). */
+export interface CellSetting {
+  relief: number;
+  coverage: number;
+}
+
+function footprintArea(b: Building): number {
+  const ring = b.footprint;
+  if (!ring || ring.length < 3) return b.width * b.depth;
+  let twice = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const [x1, z1] = ring[i];
+    const [x2, z2] = ring[(i + 1) % ring.length];
+    twice += x1 * z2 - x2 * z1;
+  }
+  return Math.abs(twice) / 2;
+}
+
+/**
+ * Building coverage around any point: the footprint area of the buildings whose reference
+ * point lies within BUILT_RADIUS, over the area of that circle. Palace grounds and parks come
+ * out low, street blocks high.
+ */
+export function coverageLookup(buildings: Building[]): (x: number, z: number) => number {
+  const buckets = new Map<number, { x: number; z: number; area: number }[]>();
+  const key = (bx: number, bz: number) => bx * 100003 + bz;
+  for (const b of buildings) {
+    if (b.underground) continue;
+    const k = key(Math.floor(b.x / BUILT_RADIUS), Math.floor(b.z / BUILT_RADIUS));
+    const entry = { x: b.x, z: b.z, area: footprintArea(b) };
+    const list = buckets.get(k);
+    if (list) list.push(entry);
+    else buckets.set(k, [entry]);
+  }
+  const circle = Math.PI * BUILT_RADIUS * BUILT_RADIUS;
+  return (x, z) => {
+    const bx = Math.floor(x / BUILT_RADIUS);
+    const bz = Math.floor(z / BUILT_RADIUS);
+    let area = 0;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        for (const b of buckets.get(key(bx + dx, bz + dz)) ?? []) {
+          if (Math.hypot(b.x - x, b.z - z) <= BUILT_RADIUS) area += b.area;
+        }
+      }
+    }
+    return Math.min(1, area / circle);
+  };
+}
 
 /** Ground counts as flat when it rises and falls no more than this (m) within the radius below. */
 export const FLAT_MAX_RELIEF = 15;

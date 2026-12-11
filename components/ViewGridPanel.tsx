@@ -3,12 +3,17 @@
 import { useEffect, useState } from 'react';
 import { metersToLonLat } from '@/lib/geo';
 import {
+  BUILT_MIN_COVERAGE,
+  BUILT_RADIUS,
   FLAT_MAX_RELIEF,
   FLAT_RADIUS,
   VIEW_INDICATORS,
   barScale,
   cellValue,
+  type CellSetting,
+  type ExcludeReason,
   type GridPlan,
+  type ViewArea,
   type ViewCell,
   type ViewIndicator,
   type ViewRanking,
@@ -75,9 +80,10 @@ interface ViewGridPanelProps {
   /** Edge margins (m) on offer, and the one in use; cells inside the margin are never ranked */
   margins: number[];
   margin: number;
-  /** Whether only cells on flat ground are ranked */
-  flatOnly: boolean;
-  onFlatOnly: (on: boolean) => void;
+  /** Which cells are ranked, and what surrounds each one (for the CSV) */
+  area: ViewArea;
+  onArea: (area: ViewArea) => void;
+  settings: Map<ViewCell, CellSetting>;
   eyeHeight: number;
   indicator: ViewIndicator;
   display: ViewGridDisplay;
@@ -106,8 +112,19 @@ interface ViewGridPanelProps {
 
 const km = (meters: number) => (meters / 1000).toFixed(1);
 
+const EXCLUDE_LABELS: Record<ExcludeReason, string> = {
+  edge: '가장자리 제외',
+  slope: '산자락 제외',
+  open: '빈 땅 제외',
+};
+const AREA_CHOICES: { key: ViewArea; label: string }[] = [
+  { key: 'all', label: '전체' },
+  { key: 'flat', label: '평지만' },
+  { key: 'built', label: '시가지만' },
+];
+
 /** One row per cell with every measure, and the cell's rank under each indicator. */
-function toCsv(result: ViewGridResult, rankings: ViewRankings | null): string {
+function toCsv(result: ViewGridResult, rankings: ViewRankings | null, settings: Map<ViewCell, CellSetting>): string {
   const ranks = VIEW_INDICATORS.map(
     (i) => new Map(rankings?.[i.key].ranked.map((cell, index) => [cell, index + 1])),
   );
@@ -128,6 +145,8 @@ function toCsv(result: ViewGridResult, rankings: ViewRankings | null): string {
     '능선 가시율 360°(%)',
     '하늘 개방도(%)',
     '돌파 건물(동)',
+    `지형 기복 ${FLAT_RADIUS} m(m)`,
+    `주변 건폐율 ${BUILT_RADIUS} m(%)`,
     ...VIEW_INDICATORS.map((i) => `순위: ${i.label}`),
     '비고',
   ];
@@ -136,8 +155,9 @@ function toCsv(result: ViewGridResult, rankings: ViewRankings | null): string {
     const [lon, lat] = metersToLonLat(x, z);
     const place = [cell.col + 1, cell.row + 1, lon.toFixed(6), lat.toFixed(6), x.toFixed(1), z.toFixed(1)];
     const reason = excluded?.get(cell);
+    const setting = settings.get(cell);
     const note = [
-      reason === 'edge' ? '가장자리 제외' : reason === 'slope' ? '산자락 제외' : '',
+      reason ? EXCLUDE_LABELS[reason] : '',
       cell.point && cell.ridgeVisibility === null ? '능선 없음' : '',
     ]
       .filter(Boolean)
@@ -153,19 +173,25 @@ function toCsv(result: ViewGridResult, rankings: ViewRankings | null): string {
           cell.ridgeVisibility === null ? '' : (cell.ridgeVisibility * 100).toFixed(0),
           (cell.skyOpenness * 100).toFixed(0),
           cell.intrudingCount,
+          setting ? setting.relief.toFixed(0) : '',
+          setting ? (setting.coverage * 100).toFixed(0) : '',
           ...ranks.map((rank) => rank.get(cell) ?? ''),
           note,
         ]
-      : [result.eyeHeight, '', '', '', '', '', '', '', '', ...ranks.map(() => ''), '건물로 덮임'];
+      : [result.eyeHeight, '', '', '', '', '', '', '', '', '', '', ...ranks.map(() => ''), '건물로 덮임'];
     return [...place, ...values].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',');
   });
   return [header.join(','), ...lines].join('\n');
 }
 
 /** Saves every cell of a result as a CSV file. */
-export function downloadGridCsv(result: ViewGridResult, rankings: ViewRankings | null) {
+export function downloadGridCsv(
+  result: ViewGridResult,
+  rankings: ViewRankings | null,
+  settings: Map<ViewCell, CellSetting>,
+) {
   // BOM so Excel on Windows reads the Korean headers as UTF-8
-  const blob = new Blob(['\ufeff', toCsv(result, rankings)], { type: 'text/csv;charset=utf-8' });
+  const blob = new Blob(['\ufeff', toCsv(result, rankings, settings)], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -182,8 +208,9 @@ export default function ViewGridPanel({
   cellSize,
   margins,
   margin,
-  flatOnly,
-  onFlatOnly,
+  area,
+  onArea,
+  settings,
   eyeHeight,
   indicator,
   display,
@@ -232,6 +259,7 @@ export default function ViewGridPanel({
   const reasons = ranking ? [...ranking.excluded.values()] : [];
   const edgeCount = reasons.filter((r) => r === 'edge').length;
   const slopeCount = reasons.filter((r) => r === 'slope').length;
+  const openCount = reasons.filter((r) => r === 'open').length;
   const stale = result !== null && (result.eyeHeight !== eyeHeight || result.plan.cellSize !== cellSize);
 
   const row = (cell: ViewCell, i: number, kind: 'best' | 'worst') => (
@@ -425,34 +453,32 @@ export default function ViewGridPanel({
           <div className="view-grid-field">
             <span>대상</span>
             <div className="view-grid-choices">
-              <button
-                type="button"
-                className={!flatOnly ? 'active' : undefined}
-                aria-pressed={!flatOnly}
-                onClick={() => onFlatOnly(false)}
-              >
-                전체
-              </button>
-              <button
-                type="button"
-                className={flatOnly ? 'active' : undefined}
-                aria-pressed={flatOnly}
-                onClick={() => onFlatOnly(true)}
-              >
-                평지만
-              </button>
+              {AREA_CHOICES.map((choice) => (
+                <button
+                  key={choice.key}
+                  type="button"
+                  className={choice.key === area ? 'active' : undefined}
+                  aria-pressed={choice.key === area}
+                  onClick={() => onArea(choice.key)}
+                >
+                  {choice.label}
+                </button>
+              ))}
             </div>
           </div>
-          {flatOnly && (
+          {area !== 'all' && (
             <p className="view-grid-note">
-              반경 {FLAT_RADIUS} m 안의 지형 기복이 {FLAT_MAX_RELIEF} m 이하인 칸만 비교합니다. 산자락을 빼고 도심
-              바닥에서 그나마 나은 곳을 찾습니다. 색과 막대도 이 범위에 맞춰집니다.
+              반경 {FLAT_RADIUS} m 안의 지형 기복이 {FLAT_MAX_RELIEF} m 이하인 칸만 비교합니다(산자락 제외).
+              {area === 'built' &&
+                ` 그중에서도 반경 ${BUILT_RADIUS} m 안 건폐율이 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상인 칸만 남깁니다(궁궐·공원 같은 빈 땅 제외).`}{' '}
+              색과 막대도 이 범위에 맞춰집니다.
             </p>
           )}
           <p className="view-grid-note">
             전체 {result.cells.length.toLocaleString()}칸
             {edgeCount > 0 && ` · 가장자리 제외 ${edgeCount.toLocaleString()}칸`}
-            {slopeCount > 0 && ` · 산자락 제외 ${slopeCount.toLocaleString()}칸`} · 설 수 있는 곳{' '}
+            {slopeCount > 0 && ` · 산자락 제외 ${slopeCount.toLocaleString()}칸`}
+            {openCount > 0 && ` · 빈 땅 제외 ${openCount.toLocaleString()}칸`} · 설 수 있는 곳{' '}
             {standing.toLocaleString()}칸 · 평균 {format(ranking.mean)}
           </p>
           <p className="view-grid-note">
@@ -475,7 +501,7 @@ export default function ViewGridPanel({
             </>
           )}
           <div className="view-grid-run">
-            <button type="button" onClick={() => downloadGridCsv(result, rankings)}>
+            <button type="button" onClick={() => downloadGridCsv(result, rankings, settings)}>
               CSV 내보내기
             </button>
             <span>{new Date(result.finishedAt).toLocaleString('ko-KR', { dateStyle: 'short', timeStyle: 'short' })} 분석</span>

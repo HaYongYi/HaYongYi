@@ -24,11 +24,15 @@ import {
   barScale,
   cellValue,
   gridDimensions,
+  BUILT_MIN_COVERAGE,
   FLAT_MAX_RELIEF,
+  coverageLookup,
   planGrid,
   rankCells,
   terrainRelief,
+  type CellSetting,
   type ExcludeReason,
+  type ViewArea,
   type GridPlan,
   type ViewCell,
   type ViewIndicator,
@@ -654,8 +658,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   // Tiles on the ground, or a bar chart floating above the roofs where buildings would hide them
   const [gridDisplay, setGridDisplay] = useState<ViewGridDisplay>('bars');
   const [gridSteps, setGridSteps] = useState(BAR_STEPS[0]);
-  // Ranks only cells on flat ground, to find the better places within the city floor
-  const [gridFlatOnly, setGridFlatOnly] = useState(false);
+  // Which cells are ranked: all, flat ground only, or flat ground that is built up
+  const [gridArea, setGridArea] = useState<ViewArea>('all');
   // The three indicators side by side; opens by itself when a run finishes
   const [compareOpen, setCompareOpen] = useState(false);
   // A run in progress: set to start, cleared when it finishes or is stopped
@@ -780,6 +784,18 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     }
     setGridResult(stored);
   }, [gridSignature]);
+  // Terrain relief and building coverage around each standing point, worked out once per result
+  const gridSettings = useMemo(() => {
+    const settings = new Map<ViewCell, CellSetting>();
+    if (!gridResult) return settings;
+    const coverageAt = coverageLookup(buildings);
+    for (const cell of gridResult.cells) {
+      if (!cell.point) continue;
+      const [x, z] = cell.point;
+      settings.set(cell, { relief: terrainRelief(elevation ?? null, x, z), coverage: coverageAt(x, z) });
+    }
+    return settings;
+  }, [gridResult, buildings, elevation]);
   // Every indicator is ranked over the same cells, so the three results can be shown together
   const gridRankings = useMemo(() => {
     if (!gridResult) return null;
@@ -793,23 +809,26 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       ) {
         return 'edge';
       }
+      const setting = gridSettings.get(cell);
+      if (gridArea === 'all' || !setting) return null;
       // Flat ground only: foothill cells would otherwise take every place on the list
-      if (gridFlatOnly && cell.point && terrainRelief(elevation ?? null, cell.point[0], cell.point[1]) > FLAT_MAX_RELIEF) {
-        return 'slope';
-      }
+      if (setting.relief > FLAT_MAX_RELIEF) return 'slope';
+      // Built-up ground only: palace grounds and parks are open for lack of buildings, not by design
+      if (gridArea === 'built' && setting.coverage < BUILT_MIN_COVERAGE) return 'open';
       return null;
     };
     // Listed places stay a set distance apart whatever the cell size, and never closer than three cells
     const separation = Math.max(3, Math.ceil(VIEW_GRID_PLACE_GAP / gridResult.plan.cellSize));
     const rank = (indicator: ViewIndicator) => rankCells(gridResult.cells, indicator, { exclude, separation });
     return { ridgeView: rank('ridgeView'), ridgeVisibility: rank('ridgeVisibility'), skyOpenness: rank('skyOpenness') };
-  }, [gridResult, gridMargin, bounds, gridFlatOnly, elevation]);
+  }, [gridResult, gridMargin, bounds, gridArea, gridSettings]);
   const gridRanking = gridRankings ? gridRankings[gridIndicator] : null;
   // The CSV of a finished run is saved once its rankings exist
   useEffect(() => {
     if (!gridSavePending.current || !gridResult || !gridRankings) return;
     gridSavePending.current = false;
-    downloadGridCsv(gridResult, gridRankings);
+    downloadGridCsv(gridResult, gridRankings, gridSettings);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gridResult, gridRankings]);
   // Opening the page with ?grid=run starts the analysis straight away
   useEffect(() => {
@@ -1928,8 +1947,9 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           margins={gridMargins}
           margin={gridMargin}
           onMargin={setGridMarginChoice}
-          flatOnly={gridFlatOnly}
-          onFlatOnly={setGridFlatOnly}
+          area={gridArea}
+          onArea={setGridArea}
+          settings={gridSettings}
           onCellSize={setGridCellSize}
           onEyeHeight={setEyeHeight}
           onIndicator={setGridIndicator}
@@ -1951,7 +1971,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           bounds={bounds}
           roads={roads}
           margin={gridMargin}
-          flatOnly={gridFlatOnly}
+          area={gridArea}
           onPick={(cell) => {
             setCompareOpen(false);
             showCell(cell);

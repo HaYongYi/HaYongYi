@@ -3,11 +3,14 @@
 import { useMemo, useRef } from 'react';
 import type { Road } from '@/lib/types';
 import {
+  BUILT_MIN_COVERAGE,
+  BUILT_RADIUS,
   FLAT_MAX_RELIEF,
   FLAT_RADIUS,
   VIEW_INDICATORS,
   cellValue,
   type GridBounds,
+  type ViewArea,
   type ViewCell,
   type ViewRanking,
 } from '@/lib/view-grid';
@@ -31,8 +34,8 @@ interface ViewGridCompareProps {
   roads: Road[];
   /** Edge margin (m) left out of the rankings */
   margin: number;
-  /** Whether only cells on flat ground were ranked */
-  flatOnly: boolean;
+  /** Which cells were ranked */
+  area: ViewArea;
   onPick: (cell: ViewCell) => void;
   onClose: () => void;
 }
@@ -58,7 +61,7 @@ export default function ViewGridCompare({
   bounds,
   roads,
   margin,
-  flatOnly,
+  area,
   onPick,
   onClose,
 }: ViewGridCompareProps) {
@@ -316,7 +319,10 @@ export default function ViewGridCompare({
           </text>
           <text x={GAP} y={70} fontSize={13} fill={MUTED}>
             격자 {plan.cellSize} m · 눈높이 {result.eyeHeight} m · 가장자리 {margin} m 제외
-            {flatOnly && ` · 평지만(반경 ${FLAT_RADIUS} m 기복 ${FLAT_MAX_RELIEF} m 이하)`} · 순위 대상{' '}
+            {area === 'flat' && ` · 평지만(반경 ${FLAT_RADIUS} m 기복 ${FLAT_MAX_RELIEF} m 이하)`}
+            {area === 'built' &&
+              ` · 시가지만(기복 ${FLAT_MAX_RELIEF} m 이하, 반경 ${BUILT_RADIUS} m 건폐율 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상)`}{' '}
+            · 순위 대상{' '}
             {ranked.toLocaleString()}칸 (전체 {cells.length.toLocaleString()}칸)
           </text>
           {VIEW_INDICATORS.map(column)}
