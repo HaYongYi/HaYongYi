@@ -7,6 +7,7 @@ import {
   BUILT_RADIUS,
   FLAT_MAX_RELIEF,
   FLAT_RADIUS,
+  ROAD_NEAR,
   VIEW_INDICATORS,
   cellValue,
   type GridBounds,
@@ -321,7 +322,7 @@ export default function ViewGridCompare({
             격자 {plan.cellSize} m · 눈높이 {result.eyeHeight} m · 가장자리 {margin} m 제외
             {area === 'flat' && ` · 평지만(반경 ${FLAT_RADIUS} m 기복 ${FLAT_MAX_RELIEF} m 이하)`}
             {area === 'built' &&
-              ` · 시가지만(기복 ${FLAT_MAX_RELIEF} m 이하, 반경 ${BUILT_RADIUS} m 건폐율 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상)`}{' '}
+              ` · 시가지만(기복 ${FLAT_MAX_RELIEF} m 이하, 반경 ${BUILT_RADIUS} m 건폐율 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상 또는 도로 ${ROAD_NEAR} m 이내)`}{' '}
             · 순위 대상{' '}
             {ranked.toLocaleString()}칸 (전체 {cells.length.toLocaleString()}칸)
           </text>

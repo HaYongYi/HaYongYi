@@ -7,6 +7,7 @@ import {
   BUILT_RADIUS,
   FLAT_MAX_RELIEF,
   FLAT_RADIUS,
+  ROAD_NEAR,
   VIEW_INDICATORS,
   barScale,
   cellValue,
@@ -147,6 +148,7 @@ function toCsv(result: ViewGridResult, rankings: ViewRankings | null, settings: 
     '돌파 건물(동)',
     `지형 기복 ${FLAT_RADIUS} m(m)`,
     `주변 건폐율 ${BUILT_RADIUS} m(%)`,
+    '도로까지 거리(m)',
     ...VIEW_INDICATORS.map((i) => `순위: ${i.label}`),
     '비고',
   ];
@@ -175,10 +177,11 @@ function toCsv(result: ViewGridResult, rankings: ViewRankings | null, settings: 
           cell.intrudingCount,
           setting ? setting.relief.toFixed(0) : '',
           setting ? (setting.coverage * 100).toFixed(0) : '',
+          setting && Number.isFinite(setting.road) ? setting.road.toFixed(0) : '',
           ...ranks.map((rank) => rank.get(cell) ?? ''),
           note,
         ]
-      : [result.eyeHeight, '', '', '', '', '', '', '', '', '', '', ...ranks.map(() => ''), '건물로 덮임'];
+      : [result.eyeHeight, '', '', '', '', '', '', '', '', '', '', '', ...ranks.map(() => ''), '건물로 덮임'];
     return [...place, ...values].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',');
   });
   return [header.join(','), ...lines].join('\n');
@@ -470,7 +473,7 @@ export default function ViewGridPanel({
             <p className="view-grid-note">
               반경 {FLAT_RADIUS} m 안의 지형 기복이 {FLAT_MAX_RELIEF} m 이하인 칸만 비교합니다(산자락 제외).
               {area === 'built' &&
-                ` 그중에서도 반경 ${BUILT_RADIUS} m 안 건폐율이 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상인 칸만 남깁니다(궁궐·공원 같은 빈 땅 제외).`}{' '}
+                ` 그중에서도 반경 ${BUILT_RADIUS} m 안 건폐율이 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상이거나 도로 중심선에서 ${ROAD_NEAR} m 안에 있는 칸만 남깁니다(궁궐·공원 내부 같은 빈 땅 제외).`}{' '}
               색과 막대도 이 범위에 맞춰집니다.
             </p>
           )}

@@ -24,9 +24,10 @@ import {
   barScale,
   cellValue,
   gridDimensions,
-  BUILT_MIN_COVERAGE,
   FLAT_MAX_RELIEF,
   coverageLookup,
+  isBuiltUp,
+  roadDistanceLookup,
   planGrid,
   rankCells,
   terrainRelief,
@@ -789,13 +790,18 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     const settings = new Map<ViewCell, CellSetting>();
     if (!gridResult) return settings;
     const coverageAt = coverageLookup(buildings);
+    const roadAt = roadDistanceLookup(roads);
     for (const cell of gridResult.cells) {
       if (!cell.point) continue;
       const [x, z] = cell.point;
-      settings.set(cell, { relief: terrainRelief(elevation ?? null, x, z), coverage: coverageAt(x, z) });
+      settings.set(cell, {
+        relief: terrainRelief(elevation ?? null, x, z),
+        coverage: coverageAt(x, z),
+        road: roadAt(x, z),
+      });
     }
     return settings;
-  }, [gridResult, buildings, elevation]);
+  }, [gridResult, buildings, roads, elevation]);
   // Every indicator is ranked over the same cells, so the three results can be shown together
   const gridRankings = useMemo(() => {
     if (!gridResult) return null;
@@ -814,7 +820,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       // Flat ground only: foothill cells would otherwise take every place on the list
       if (setting.relief > FLAT_MAX_RELIEF) return 'slope';
       // Built-up ground only: palace grounds and parks are open for lack of buildings, not by design
-      if (gridArea === 'built' && setting.coverage < BUILT_MIN_COVERAGE) return 'open';
+      if (gridArea === 'built' && !isBuiltUp(setting)) return 'open';
       return null;
     };
     // Listed places stay a set distance apart whatever the cell size, and never closer than three cells

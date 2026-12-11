@@ -1,6 +1,6 @@
 import { elevationAt, type ElevationGrid } from './elevation';
 import { analyzeSkyline } from './skyline';
-import type { Building } from './types';
+import type { Building, Road } from './types';
 import { bestSector } from './view-sector';
 import { targetsInSector } from './viewpoints';
 
@@ -215,6 +215,65 @@ export const BUILT_RADIUS = 150;
 export interface CellSetting {
   relief: number;
   coverage: number;
+  /** Distance (m) to the nearest road centreline; Infinity when none is within ROAD_REACH */
+  road: number;
+}
+
+/** A point this close (m) to a road centreline stands on a street, however empty its surroundings. */
+export const ROAD_NEAR = 40;
+/** Roads farther than this (m) are not looked for. */
+export const ROAD_REACH = 100;
+
+/**
+ * True for a cell of the built-up city: enough buildings around it, or a street underfoot.
+ * The second test keeps wide avenues and squares, where little of the ground nearby is built on.
+ */
+export function isBuiltUp(setting: CellSetting): boolean {
+  return setting.coverage >= BUILT_MIN_COVERAGE || setting.road <= ROAD_NEAR;
+}
+
+/** Distance from any point to the nearest road centreline, up to ROAD_REACH. */
+export function roadDistanceLookup(roads: Road[]): (x: number, z: number) => number {
+  type Segment = [number, number, number, number];
+  const buckets = new Map<number, Segment[]>();
+  const key = (bx: number, bz: number) => bx * 100003 + bz;
+  for (const road of roads) {
+    for (let i = 0; i + 1 < road.points.length; i++) {
+      const [x1, z1] = road.points[i];
+      const [x2, z2] = road.points[i + 1];
+      const segment: Segment = [x1, z1, x2, z2];
+      // A long segment is filed under every bucket it passes through
+      const steps = Math.max(1, Math.ceil(Math.hypot(x2 - x1, z2 - z1) / (ROAD_REACH / 2)));
+      let last = NaN;
+      for (let s = 0; s <= steps; s++) {
+        const k = key(
+          Math.floor((x1 + ((x2 - x1) * s) / steps) / ROAD_REACH),
+          Math.floor((z1 + ((z2 - z1) * s) / steps) / ROAD_REACH),
+        );
+        if (k === last) continue;
+        last = k;
+        const list = buckets.get(k);
+        if (list) list.push(segment);
+        else buckets.set(k, [segment]);
+      }
+    }
+  }
+  return (x, z) => {
+    const bx = Math.floor(x / ROAD_REACH);
+    const bz = Math.floor(z / ROAD_REACH);
+    let nearest = Infinity;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        for (const [x1, z1, x2, z2] of buckets.get(key(bx + dx, bz + dz)) ?? []) {
+          const lengthSquared = (x2 - x1) ** 2 + (z2 - z1) ** 2;
+          const t = lengthSquared > 0 ? Math.min(1, Math.max(0, ((x - x1) * (x2 - x1) + (z - z1) * (z2 - z1)) / lengthSquared)) : 0;
+          const distance = Math.hypot(x - (x1 + (x2 - x1) * t), z - (z1 + (z2 - z1) * t));
+          if (distance < nearest) nearest = distance;
+        }
+      }
+    }
+    return nearest <= ROAD_REACH ? nearest : Infinity;
+  };
 }
 
 function footprintArea(b: Building): number {
