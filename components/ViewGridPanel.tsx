@@ -1,0 +1,583 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import { metersToLonLat } from '@/lib/geo';
+import {
+  BUILT_MIN_COVERAGE,
+  BUILT_RADIUS,
+  FLAT_MAX_RELIEF,
+  FLAT_RADIUS,
+  ROAD_NEAR,
+  RELIEF_LIMITS,
+  VIEW_INDICATORS,
+  barScale,
+  indicatorHint,
+  placeLabel,
+  cellValue,
+  type CellSetting,
+  type ExcludeReason,
+  type GridPlan,
+  type ViewScope,
+  type ViewCell,
+  type ViewIndicator,
+  type ViewRanking,
+} from '@/lib/view-grid';
+import { VIEW_WIDTHS, compassName } from '@/lib/view-sector';
+
+/** Colour ramp of the grid cells, worst to best. Dark is a poor view, bright a good one. */
+export const VIEW_RAMP = ['#440154', '#3b528b', '#21918c', '#5ec962', '#fde725'];
+/** Cells with a standing point but no value for the indicator (no ridge in sight). */
+export const VIEW_EMPTY_COLOR = '#9aa0a6';
+export const VIEW_BEST_COLOR = '#1d4ed8';
+export const VIEW_WORST_COLOR = '#c1121f';
+
+/** Colour of the ramp at t, from 0 (worst) to 1 (best), as a CSS hex string. */
+export function rampColor(t: number): string {
+  const position = Math.min(Math.max(t, 0), 1) * (VIEW_RAMP.length - 1);
+  const i = Math.min(Math.floor(position), VIEW_RAMP.length - 2);
+  const channel = (hex: string, at: number) => parseInt(hex.slice(at, at + 2), 16);
+  return `#${[1, 3, 5]
+    .map((at) => {
+      const from = channel(VIEW_RAMP[i], at);
+      const to = channel(VIEW_RAMP[i + 1], at);
+      return Math.round(from + (to - from) * (position - i))
+        .toString(16)
+        .padStart(2, '0');
+    })
+    .join('')}`;
+}
+
+/** Above this many cells a run takes minutes rather than seconds, and the panel says so. */
+const LONG_RUN_CELLS = 5000;
+const MIN_EYE_HEIGHT = 0.5;
+const MAX_EYE_HEIGHT = 500;
+
+export interface ViewGridResult {
+  plan: GridPlan;
+  cells: ViewCell[];
+  /** Eye height (m) the cells were measured at */
+  eyeHeight: number;
+  /** When the run finished, as an ISO timestamp */
+  finishedAt: string;
+}
+
+/** One ranking per indicator, all over the same cells. */
+export type ViewRankings = Record<ViewIndicator, ViewRanking>;
+
+/** How the cells are drawn: tiles on the ground, or a bar chart floating above the roofs. */
+export type ViewGridDisplay = 'ground' | 'bars';
+
+export interface ViewGridProgress {
+  done: number;
+  total: number;
+  /** Estimated seconds left; null until the first cells are in */
+  secondsLeft: number | null;
+}
+
+interface ViewGridPanelProps {
+  /** Extent of the analysed area (m) */
+  width: number;
+  height: number;
+  /** Cell sizes on offer with the number of cells each gives */
+  sizes: { size: number; cells: number }[];
+  cellSize: number;
+  /** Edge margins (m) on offer, and the one in use; cells inside the margin are never ranked */
+  margins: number[];
+  margin: number;
+  /** Which cells are ranked, and what surrounds each one (for the CSV) */
+  scope: ViewScope;
+  onScope: (scope: ViewScope) => void;
+  settings: Map<ViewCell, CellSetting>;
+  eyeHeight: number;
+  indicator: ViewIndicator;
+  display: ViewGridDisplay;
+  onDisplay: (display: ViewGridDisplay) => void;
+  /** Step counts on offer for the bar chart, and the one in use */
+  stepChoices: number[];
+  steps: number;
+  onSteps: (steps: number) => void;
+  progress: ViewGridProgress | null;
+  result: ViewGridResult | null;
+  rankings: ViewRankings | null;
+  /** Width of the cone of vision (deg) the ridge view is read at, and the widths on offer */
+  viewWidth: number;
+  viewWidths: number[];
+  onViewWidth: (width: number) => void;
+  /** Whether a finished run saves its CSV by itself */
+  autoSave: boolean;
+  onAutoSave: (on: boolean) => void;
+  onCellSize: (size: number) => void;
+  onMargin: (margin: number) => void;
+  onEyeHeight: (height: number) => void;
+  onIndicator: (indicator: ViewIndicator) => void;
+  onRun: () => void;
+  onStop: () => void;
+  /** Opens the three indicators side by side */
+  onCompare: () => void;
+  onPick: (cell: ViewCell) => void;
+  onClose: () => void;
+}
+
+const km = (meters: number) => (meters / 1000).toFixed(1);
+
+const EXCLUDE_LABELS: Record<ExcludeReason, string> = {
+  edge: '가장자리 제외',
+  slope: '산자락 제외',
+  open: '빈 땅·산지 제외',
+};
+
+/** One row per cell with every measure, and the cell's rank under each indicator. */
+function toCsv(
+  result: ViewGridResult,
+  rankings: ViewRankings | null,
+  settings: Map<ViewCell, CellSetting>,
+  viewWidth: number,
+): string {
+  const ranks = VIEW_INDICATORS.map(
+    (i) => new Map(rankings?.[i.key].ranked.map((cell, index) => [cell, index + 1])),
+  );
+  const excluded = rankings?.ridgeView.excluded;
+  const header = [
+    '열',
+    '행',
+    '경도',
+    '위도',
+    'x(m)',
+    'z(m)',
+    '눈높이(m)',
+    '시야 폭(°)',
+    '최적 방향 능선 조망(°)',
+    '최적 방향(°)',
+    '방위',
+    '조망 대상',
+    '방향 내 능선 가시율(%)',
+    '능선 가시율 360°(%)',
+    '하늘 개방도(%)',
+    '돌파 건물(동)',
+    `지형 기복 ${FLAT_RADIUS} m(m)`,
+    `주변 건폐율 ${BUILT_RADIUS} m(%)`,
+    '도로까지 거리(m)',
+    '가까운 도로',
+    '가까운 건물',
+    // Every cone width side by side, for checking how much the results depend on it
+    ...VIEW_WIDTHS.flatMap((w) => [`능선 조망 시야 ${w}°(°)`, `최적 방향 시야 ${w}°(°)`]),
+    ...VIEW_INDICATORS.map((i) => `순위: ${i.label}`),
+    '비고',
+  ];
+  const lines = result.cells.map((cell) => {
+    const [x, z] = cell.point ?? [cell.cx, cell.cz];
+    const [lon, lat] = metersToLonLat(x, z);
+    const place = [cell.col + 1, cell.row + 1, lon.toFixed(6), lat.toFixed(6), x.toFixed(1), z.toFixed(1)];
+    const reason = excluded?.get(cell);
+    const setting = settings.get(cell);
+    const note = [
+      reason ? EXCLUDE_LABELS[reason] : '',
+      cell.point && cell.ridgeVisibility === null ? '능선 없음' : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const values = cell.point
+      ? [
+          result.eyeHeight,
+          viewWidth,
+          cell.ridgeView.toFixed(2),
+          cell.direction === null ? '' : cell.direction.toFixed(0),
+          cell.direction === null ? '' : compassName(cell.direction),
+          cell.targets.join('·'),
+          cell.direction === null ? '' : (cell.preservation * 100).toFixed(0),
+          cell.ridgeVisibility === null ? '' : (cell.ridgeVisibility * 100).toFixed(0),
+          (cell.skyOpenness * 100).toFixed(0),
+          cell.intrudingCount,
+          setting ? setting.relief.toFixed(0) : '',
+          setting ? (setting.coverage * 100).toFixed(0) : '',
+          setting && Number.isFinite(setting.road) ? setting.road.toFixed(0) : '',
+          setting?.roadName ?? '',
+          setting?.landmark ?? '',
+          ...VIEW_WIDTHS.flatMap((w) => {
+            const at = cell.widths?.[w];
+            return at ? [at[0].toFixed(2), at[1] === null ? '' : at[1].toFixed(0)] : ['', ''];
+          }),
+          ...ranks.map((rank) => rank.get(cell) ?? ''),
+          note,
+        ]
+      : [
+          result.eyeHeight,
+          viewWidth,
+          ...Array(13 + VIEW_WIDTHS.length * 2).fill(''),
+          ...ranks.map(() => ''),
+          '건물로 덮임',
+        ];
+    return [...place, ...values].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',');
+  });
+  return [header.join(','), ...lines].join('\n');
+}
+
+/** Saves every cell of a result as a CSV file. */
+export function downloadGridCsv(
+  result: ViewGridResult,
+  rankings: ViewRankings | null,
+  settings: Map<ViewCell, CellSetting>,
+  viewWidth: number,
+) {
+  // BOM so Excel on Windows reads the Korean headers as UTF-8
+  const blob = new Blob(['\ufeff', toCsv(result, rankings, settings, viewWidth)], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `view-grid-${result.plan.cellSize}m-${result.finishedAt.slice(0, 10)}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+/** Runs the skyline analysis over a grid and lists the cells with the best and worst views. */
+export default function ViewGridPanel({
+  width,
+  height,
+  sizes,
+  cellSize,
+  margins,
+  margin,
+  scope,
+  onScope,
+  settings,
+  eyeHeight,
+  indicator,
+  display,
+  onDisplay,
+  stepChoices,
+  steps,
+  onSteps,
+  progress,
+  result,
+  rankings,
+  viewWidth,
+  viewWidths,
+  onViewWidth,
+  autoSave,
+  onAutoSave,
+  onCellSize,
+  onMargin,
+  onEyeHeight,
+  onIndicator,
+  onRun,
+  onStop,
+  onCompare,
+  onPick,
+  onClose,
+}: ViewGridPanelProps) {
+  // Draft text of the eye height, so the field can be empty or half-typed while editing
+  const [heightText, setHeightText] = useState(String(eyeHeight));
+  useEffect(() => {
+    setHeightText(String(eyeHeight));
+  }, [eyeHeight]);
+  const changeHeight = (text: string) => {
+    setHeightText(text);
+    const value = Number(text);
+    if (text.trim() !== '' && Number.isFinite(value) && value >= MIN_EYE_HEIGHT && value <= MAX_EYE_HEIGHT) {
+      onEyeHeight(value);
+    }
+  };
+
+  const ranking = rankings ? rankings[indicator] : null;
+  // What one block of the bar chart is worth, in the indicator's unit
+  const blockStep = barScale(indicator, ranking?.max ?? 0, steps).step;
+  const blockLabel = `${Number(blockStep.toFixed(2))}${VIEW_INDICATORS.find((i) => i.key === indicator)?.unit ?? ''}`;
+  const meta = VIEW_INDICATORS.find((i) => i.key === indicator) ?? VIEW_INDICATORS[0];
+  const digits = indicator === 'ridgeView' ? 2 : 0;
+  const format = (value: number) => `${value.toFixed(digits)}${meta.unit}`;
+  const running = progress !== null;
+  const cellCount = sizes.find((s) => s.size === cellSize)?.cells ?? 0;
+  const standing = result && ranking ? result.cells.filter((c) => c.point && !ranking.excluded.has(c)).length : 0;
+  const reasons = ranking ? [...ranking.excluded.values()] : [];
+  const edgeCount = reasons.filter((r) => r === 'edge').length;
+  const slopeCount = reasons.filter((r) => r === 'slope').length;
+  const openCount = reasons.filter((r) => r === 'open').length;
+  const stale = result !== null && (result.eyeHeight !== eyeHeight || result.plan.cellSize !== cellSize);
+
+  const row = (cell: ViewCell, i: number, kind: 'best' | 'worst') => (
+    <li key={`${cell.col}-${cell.row}`}>
+      <button type="button" onClick={() => onPick(cell)} title="클릭하면 이 지점의 스카이라인을 분석합니다">
+        <span className={`view-grid-rank ${kind}`}>{i + 1}</span>
+        <span className="view-grid-value">{format(cellValue(cell, indicator) ?? 0)}</span>
+        <span className="view-grid-where">
+          {placeLabel(settings.get(cell)) && <b className="view-grid-place">{placeLabel(settings.get(cell))}</b>}
+          {cell.direction === null
+            ? '능선 없음'
+            : cell.ridgeView === 0
+              ? '보이는 능선 없음'
+              : `${compassName(cell.direction)} ${cell.direction.toFixed(0)}°${
+                  cell.targets.length > 0 ? ` · ${cell.targets.join('·')}` : ''
+                }`}
+          {indicator !== 'skyOpenness' && ` · 하늘 ${(cell.skyOpenness * 100).toFixed(0)}%`}
+        </span>
+      </button>
+    </li>
+  );
+
+  return (
+    <aside className="view-grid-panel" aria-label="조망 격자 분석">
+      <header>
+        <h2>조망 격자 분석</h2>
+        <button type="button" className="close" onClick={onClose} aria-label="닫기">
+          ×
+        </button>
+      </header>
+      <p className="view-grid-sub">
+        영역 {km(width)} × {km(height)} km를 격자로 나눠, 칸마다 한 지점에서 본 스카이라인을 계산합니다.
+      </p>
+
+      <div className="view-grid-field">
+        <span>격자 크기</span>
+        <div className="view-grid-choices">
+          {sizes.map((s) => (
+            <button
+              key={s.size}
+              type="button"
+              className={s.size === cellSize ? 'active' : undefined}
+              aria-pressed={s.size === cellSize}
+              disabled={running}
+              onClick={() => onCellSize(s.size)}
+            >
+              {s.size} m
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="view-grid-field">
+        <label htmlFor="view-grid-eye">눈높이</label>
+        <div className="view-grid-choices">
+          <input
+            id="view-grid-eye"
+            type="number"
+            min={MIN_EYE_HEIGHT}
+            max={MAX_EYE_HEIGHT}
+            step={0.1}
+            value={heightText}
+            disabled={running}
+            onChange={(event) => changeHeight(event.target.value)}
+            onBlur={() => setHeightText(String(eyeHeight))}
+          />
+          <span>m</span>
+        </div>
+      </div>
+
+      <label className="view-grid-check">
+        <input type="checkbox" checked={autoSave} onChange={(event) => onAutoSave(event.target.checked)} />
+        끝나면 CSV 자동 저장
+      </label>
+
+      {running ? (
+        <div className="view-grid-run">
+          <progress value={progress.done} max={progress.total} />
+          <span>
+            {progress.done.toLocaleString()} / {progress.total.toLocaleString()} 칸
+            {progress.secondsLeft !== null && ` · 약 ${Math.max(1, Math.ceil(progress.secondsLeft))}초 남음`}
+          </span>
+          <button type="button" onClick={onStop}>
+            중지
+          </button>
+        </div>
+      ) : (
+        <div className="view-grid-run">
+          <button type="button" className="primary" onClick={onRun}>
+            {result ? '다시 분석' : '분석 실행'}
+          </button>
+          <span>
+            {cellCount.toLocaleString()} 칸{cellCount > LONG_RUN_CELLS && ' · 몇 분 걸릴 수 있습니다'}
+          </span>
+        </div>
+      )}
+
+      {result && ranking && (
+        <>
+          {stale && !running && (
+            <p className="view-grid-note warn">
+              아래 결과는 {result.plan.cellSize} m 격자 · 눈높이 {result.eyeHeight} m 기준입니다. 바꾼 설정으로 보려면 다시
+              분석하세요.
+            </p>
+          )}
+          <div className="view-grid-field">
+            <label htmlFor="view-grid-indicator">지표</label>
+            <select
+              id="view-grid-indicator"
+              value={indicator}
+              onChange={(event) => onIndicator(event.target.value as ViewIndicator)}
+            >
+              {VIEW_INDICATORS.map((i) => (
+                <option key={i.key} value={i.key}>
+                  {i.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <p className="view-grid-note">{indicatorHint(indicator, viewWidth)}</p>
+          <div className="view-grid-field">
+            <span>시야 폭</span>
+            <div className="view-grid-choices">
+              {viewWidths.map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  className={w === viewWidth ? 'active' : undefined}
+                  aria-pressed={w === viewWidth}
+                  onClick={() => onViewWidth(w)}
+                >
+                  {w}°
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="view-grid-note">
+            능선 조망을 읽는 시야의 폭입니다. 60°는 원근법의 관용값이라, 40°와 90°로 바꿔 결과가 유지되는지 볼 수
+            있습니다. 다시 분석할 필요는 없고, CSV에는 세 폭의 값이 모두 들어갑니다.
+          </p>
+          <div className="view-grid-field">
+            <span>표시</span>
+            <div className="view-grid-choices">
+              <button
+                type="button"
+                className={display === 'bars' ? 'active' : undefined}
+                aria-pressed={display === 'bars'}
+                onClick={() => onDisplay('bars')}
+              >
+                3D 막대
+              </button>
+              <button
+                type="button"
+                className={display === 'ground' ? 'active' : undefined}
+                aria-pressed={display === 'ground'}
+                onClick={() => onDisplay('ground')}
+              >
+                바닥
+              </button>
+            </div>
+          </div>
+          {display === 'bars' && (
+            <div className="view-grid-field">
+              <span>단계</span>
+              <div className="view-grid-choices">
+                {stepChoices.map((count) => (
+                  <button
+                    key={count}
+                    type="button"
+                    className={count === steps ? 'active' : undefined}
+                    aria-pressed={count === steps}
+                    onClick={() => onSteps(count)}
+                  >
+                    {count}단계
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          <p className="view-grid-note">
+            {display === 'bars'
+              ? `건물 위에 띄운 반투명 막대입니다. 블록 한 개가 ${blockLabel}이고, 값이 0이면 판만 남습니다. 막대를 누르면 그 칸의 스카이라인을 분석합니다.`
+              : '지면에 칸마다 색을 칠합니다. 건물을 켜면 가려질 수 있습니다.'}
+          </p>
+          <div className="view-grid-ramp" aria-hidden="true">
+            <span>{format(ranking.min)}</span>
+            <i style={{ background: `linear-gradient(to right, ${VIEW_RAMP.join(', ')})` }} />
+            <span>{format(ranking.max)}</span>
+          </div>
+          <div className="view-grid-run">
+            <button type="button" className="primary" onClick={onCompare}>
+              3개 지표 결과 보기
+            </button>
+          </div>
+          {margins.length > 1 && (
+            <div className="view-grid-field">
+              <span>가장자리</span>
+              <div className="view-grid-choices">
+                {margins.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={m === margin ? 'active' : undefined}
+                    aria-pressed={m === margin}
+                    onClick={() => onMargin(m)}
+                  >
+                    {m} m 제외
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="view-grid-field">
+            <span>대상</span>
+            <div className="view-grid-choices">
+              {[false, true].map((builtOnly) => (
+                <button
+                  key={String(builtOnly)}
+                  type="button"
+                  className={scope.builtOnly === builtOnly ? 'active' : undefined}
+                  aria-pressed={scope.builtOnly === builtOnly}
+                  onClick={() => onScope({ ...scope, builtOnly })}
+                >
+                  {builtOnly ? '시가지만' : '전체'}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="view-grid-field">
+            <span>경사</span>
+            <div className="view-grid-choices">
+              {RELIEF_LIMITS.map((limit) => (
+                <button
+                  key={String(limit)}
+                  type="button"
+                  className={scope.maxRelief === limit ? 'active' : undefined}
+                  aria-pressed={scope.maxRelief === limit}
+                  onClick={() => onScope({ ...scope, maxRelief: limit })}
+                >
+                  {limit === null ? '제한 없음' : limit === FLAT_MAX_RELIEF ? `평지(${limit} m)` : `완경사(${limit} m)`}
+                </button>
+              ))}
+            </div>
+          </div>
+          {(scope.builtOnly || scope.maxRelief !== null) && (
+            <p className="view-grid-note">
+              {scope.maxRelief !== null &&
+                `반경 ${FLAT_RADIUS} m 안의 지형 기복이 ${scope.maxRelief} m 이하인 칸만 비교합니다(산자락 제외). `}
+              {scope.builtOnly &&
+                `시가지는 반경 ${BUILT_RADIUS} m 안 건폐율이 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상이거나, 평지에서 도로 중심선 ${ROAD_NEAR} m 안에 있는 칸입니다(궁궐·공원 내부와 산지 제외). `}
+              색과 막대도 이 범위에 맞춰집니다.
+            </p>
+          )}
+          <p className="view-grid-note">
+            전체 {result.cells.length.toLocaleString()}칸
+            {edgeCount > 0 && ` · 가장자리 제외 ${edgeCount.toLocaleString()}칸`}
+            {slopeCount > 0 && ` · 산자락 제외 ${slopeCount.toLocaleString()}칸`}
+            {openCount > 0 && ` · 빈 땅·산지 제외 ${openCount.toLocaleString()}칸`} · 설 수 있는 곳{' '}
+            {standing.toLocaleString()}칸 · 평균 {format(ranking.mean)}
+          </p>
+          <p className="view-grid-note">
+            모델 밖에는 건물이 없어 가장자리 칸의 조망은 실제보다 좋게 나오므로 순위와 지도에서 뺍니다. 아래 목록은
+            서로 300 m 이상(최소 3칸) 떨어진 곳만 싣습니다.
+          </p>
+
+          {ranking.ranked.length === 0 ? (
+            <p className="view-grid-note">이 지표로 비교할 수 있는 칸이 없습니다.</p>
+          ) : (
+            <>
+              <h3>조망이 좋은 곳</h3>
+              <ol className="view-grid-list">{ranking.best.map((cell, i) => row(cell, i, 'best'))}</ol>
+              {ranking.worst.length > 0 && (
+                <>
+                  <h3>조망이 나쁜 곳</h3>
+                  <ol className="view-grid-list">{ranking.worst.map((cell, i) => row(cell, i, 'worst'))}</ol>
+                </>
+              )}
+            </>
+          )}
+          <div className="view-grid-run">
+            <button type="button" onClick={() => downloadGridCsv(result, rankings, settings, viewWidth)}>
+              CSV 내보내기
+            </button>
+            <span>{new Date(result.finishedAt).toLocaleString('ko-KR', { dateStyle: 'short', timeStyle: 'short' })} 분석</span>
+          </div>
+        </>
+      )}
+    </aside>
+  );
+}
