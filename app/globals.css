@@ -934,3 +934,8 @@ body {
 .view-grid-check input {
   padding: 0;
 }
+
+.skyline-widths {
+  display: flex;
+  gap: 4px;
+}

@@ -10,6 +10,7 @@ import {
   ROAD_NEAR,
   VIEW_INDICATORS,
   barScale,
+  indicatorHint,
   cellValue,
   type CellSetting,
   type ExcludeReason,
@@ -19,7 +20,7 @@ import {
   type ViewIndicator,
   type ViewRanking,
 } from '@/lib/view-grid';
-import { compassName } from '@/lib/view-sector';
+import { VIEW_WIDTHS, compassName } from '@/lib/view-sector';
 
 /** Colour ramp of the grid cells, worst to best. Dark is a poor view, bright a good one. */
 export const VIEW_RAMP = ['#440154', '#3b528b', '#21918c', '#5ec962', '#fde725'];
@@ -96,6 +97,10 @@ interface ViewGridPanelProps {
   progress: ViewGridProgress | null;
   result: ViewGridResult | null;
   rankings: ViewRankings | null;
+  /** Width of the cone of vision (deg) the ridge view is read at, and the widths on offer */
+  viewWidth: number;
+  viewWidths: number[];
+  onViewWidth: (width: number) => void;
   /** Whether a finished run saves its CSV by itself */
   autoSave: boolean;
   onAutoSave: (on: boolean) => void;
@@ -125,7 +130,12 @@ const AREA_CHOICES: { key: ViewArea; label: string }[] = [
 ];
 
 /** One row per cell with every measure, and the cell's rank under each indicator. */
-function toCsv(result: ViewGridResult, rankings: ViewRankings | null, settings: Map<ViewCell, CellSetting>): string {
+function toCsv(
+  result: ViewGridResult,
+  rankings: ViewRankings | null,
+  settings: Map<ViewCell, CellSetting>,
+  viewWidth: number,
+): string {
   const ranks = VIEW_INDICATORS.map(
     (i) => new Map(rankings?.[i.key].ranked.map((cell, index) => [cell, index + 1])),
   );
@@ -138,6 +148,7 @@ function toCsv(result: ViewGridResult, rankings: ViewRankings | null, settings: 
     'x(m)',
     'z(m)',
     '눈높이(m)',
+    '시야 폭(°)',
     '최적 방향 능선 조망(°)',
     '최적 방향(°)',
     '방위',
@@ -149,6 +160,8 @@ function toCsv(result: ViewGridResult, rankings: ViewRankings | null, settings: 
     `지형 기복 ${FLAT_RADIUS} m(m)`,
     `주변 건폐율 ${BUILT_RADIUS} m(%)`,
     '도로까지 거리(m)',
+    // Every cone width side by side, for checking how much the results depend on it
+    ...VIEW_WIDTHS.flatMap((w) => [`능선 조망 시야 ${w}°(°)`, `최적 방향 시야 ${w}°(°)`]),
     ...VIEW_INDICATORS.map((i) => `순위: ${i.label}`),
     '비고',
   ];
@@ -167,6 +180,7 @@ function toCsv(result: ViewGridResult, rankings: ViewRankings | null, settings: 
     const values = cell.point
       ? [
           result.eyeHeight,
+          viewWidth,
           cell.ridgeView.toFixed(2),
           cell.direction === null ? '' : cell.direction.toFixed(0),
           cell.direction === null ? '' : compassName(cell.direction),
@@ -178,10 +192,20 @@ function toCsv(result: ViewGridResult, rankings: ViewRankings | null, settings: 
           setting ? setting.relief.toFixed(0) : '',
           setting ? (setting.coverage * 100).toFixed(0) : '',
           setting && Number.isFinite(setting.road) ? setting.road.toFixed(0) : '',
+          ...VIEW_WIDTHS.flatMap((w) => {
+            const at = cell.widths?.[w];
+            return at ? [at[0].toFixed(2), at[1] === null ? '' : at[1].toFixed(0)] : ['', ''];
+          }),
           ...ranks.map((rank) => rank.get(cell) ?? ''),
           note,
         ]
-      : [result.eyeHeight, '', '', '', '', '', '', '', '', '', '', '', ...ranks.map(() => ''), '건물로 덮임'];
+      : [
+          result.eyeHeight,
+          viewWidth,
+          ...Array(11 + VIEW_WIDTHS.length * 2).fill(''),
+          ...ranks.map(() => ''),
+          '건물로 덮임',
+        ];
     return [...place, ...values].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',');
   });
   return [header.join(','), ...lines].join('\n');
@@ -192,9 +216,10 @@ export function downloadGridCsv(
   result: ViewGridResult,
   rankings: ViewRankings | null,
   settings: Map<ViewCell, CellSetting>,
+  viewWidth: number,
 ) {
   // BOM so Excel on Windows reads the Korean headers as UTF-8
-  const blob = new Blob(['\ufeff', toCsv(result, rankings, settings)], { type: 'text/csv;charset=utf-8' });
+  const blob = new Blob(['\ufeff', toCsv(result, rankings, settings, viewWidth)], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -224,6 +249,9 @@ export default function ViewGridPanel({
   progress,
   result,
   rankings,
+  viewWidth,
+  viewWidths,
+  onViewWidth,
   autoSave,
   onAutoSave,
   onCellSize,
@@ -380,7 +408,27 @@ export default function ViewGridPanel({
               ))}
             </select>
           </div>
-          <p className="view-grid-note">{meta.hint}</p>
+          <p className="view-grid-note">{indicatorHint(indicator, viewWidth)}</p>
+          <div className="view-grid-field">
+            <span>시야 폭</span>
+            <div className="view-grid-choices">
+              {viewWidths.map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  className={w === viewWidth ? 'active' : undefined}
+                  aria-pressed={w === viewWidth}
+                  onClick={() => onViewWidth(w)}
+                >
+                  {w}°
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="view-grid-note">
+            능선 조망을 읽는 시야의 폭입니다. 60°는 원근법의 관용값이라, 40°와 90°로 바꿔 결과가 유지되는지 볼 수
+            있습니다. 다시 분석할 필요는 없고, CSV에는 세 폭의 값이 모두 들어갑니다.
+          </p>
           <div className="view-grid-field">
             <span>표시</span>
             <div className="view-grid-choices">
@@ -504,7 +552,7 @@ export default function ViewGridPanel({
             </>
           )}
           <div className="view-grid-run">
-            <button type="button" onClick={() => downloadGridCsv(result, rankings, settings)}>
+            <button type="button" onClick={() => downloadGridCsv(result, rankings, settings, viewWidth)}>
               CSV 내보내기
             </button>
             <span>{new Date(result.finishedAt).toLocaleString('ko-KR', { dateStyle: 'short', timeStyle: 'short' })} 분석</span>

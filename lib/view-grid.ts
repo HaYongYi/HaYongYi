@@ -1,7 +1,7 @@
 import { elevationAt, type ElevationGrid } from './elevation';
 import { analyzeSkyline } from './skyline';
 import type { Building, Road } from './types';
-import { bestSector } from './view-sector';
+import { VIEW_WIDTH, VIEW_WIDTHS, bestSector, sectorSpan } from './view-sector';
 import { targetsInSector } from './viewpoints';
 
 /**
@@ -19,7 +19,7 @@ export const VIEW_INDICATORS: { key: ViewIndicator; label: string; unit: string;
     key: 'ridgeView',
     label: '최적 방향 능선 조망',
     unit: '°',
-    hint: '가장 좋은 60° 방향에서, 건물에 가리지 않고 보이는 능선의 평균 앙각',
+    hint: '가장 좋은 {width}° 방향에서, 건물에 가리지 않고 보이는 능선의 평균 앙각',
   },
   {
     key: 'ridgeVisibility',
@@ -34,6 +34,11 @@ export const VIEW_INDICATORS: { key: ViewIndicator; label: string; unit: string;
     hint: '모든 방향에서 스카이라인 위로 남는 하늘의 평균 비율',
   },
 ];
+
+/** An indicator's one-line explanation, with the width of the cone of vision filled in. */
+export function indicatorHint(indicator: ViewIndicator, width: number): string {
+  return (VIEW_INDICATORS.find((i) => i.key === indicator)?.hint ?? '').replace('{width}', String(width));
+}
 
 export interface GridBounds {
   minX: number;
@@ -73,6 +78,25 @@ export interface ViewCell {
   preservation: number;
   /** Buildings that rise above the terrain line anywhere around the point */
   intrudingCount: number;
+  /**
+   * The directional measures for every cone width on offer, as [ridgeView, direction,
+   * preservation]. The fields above hold the default width; cellAtWidth swaps another in.
+   */
+  widths?: Record<number, [number, number | null, number]>;
+}
+
+/** The same cell with its directional measures taken at another cone width, when it has them. */
+export function cellAtWidth(cell: ViewCell, width: number): ViewCell {
+  const at = cell.widths?.[width];
+  if (!at || !cell.point) return cell;
+  const [ridgeView, direction, preservation] = at;
+  return {
+    ...cell,
+    ridgeView,
+    direction,
+    preservation,
+    targets: direction === null ? [] : targetsInSector(cell.point, sectorSpan(direction, width)),
+  };
 }
 
 /** Candidate standing points per cell side: the centre first, then a lattice around it. */
@@ -175,7 +199,15 @@ export function analyzeCell(
   if (!point) return cell;
 
   const result = analyzeSkyline(point, buildings, grid, eyeHeight);
-  const best = bestSector(result);
+  // The skyline is worked out once; each cone width only re-reads it
+  cell.widths = {};
+  for (const width of VIEW_WIDTHS) {
+    const sector = bestSector(result, width);
+    cell.widths[width] = sector
+      ? [sector.visibleRidge / sector.binCount, sector.center, sector.preservation]
+      : [0, null, 0];
+  }
+  const best = bestSector(result, VIEW_WIDTH);
   cell.skyOpenness = result.metrics.skyOpenness;
   cell.intrudingCount = result.metrics.intrudingCount;
   if (result.bins.some((b) => b.ridge)) {

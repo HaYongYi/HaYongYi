@@ -45,7 +45,10 @@ const LANDMARKS: { name: string; x: number; z: number }[] = [
 });
 
 /** Names of the mountains whose summit direction falls inside the cone. */
-export function targetsInSector(viewpoint: [number, number], sector: ViewSector): string[] {
+export function targetsInSector(
+  viewpoint: [number, number],
+  sector: Pick<ViewSector, 'firstBin' | 'binCount'>,
+): string[] {
   return LANDMARKS.filter((m) => inSector(sector, binOf(azimuthOf(m.x - viewpoint[0], m.z - viewpoint[1])))).map(
     (m) => m.name,
   );

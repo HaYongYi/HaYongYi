@@ -10,6 +10,9 @@ interface SkylinePanelProps {
   sector: ViewSector | null;
   /** True while the cone follows the best remaining ridge view rather than a chosen azimuth */
   autoDirection: boolean;
+  /** Cone widths (deg) on offer */
+  widths: number[];
+  onWidth: (width: number) => void;
   /** Mountains the cone looks towards */
   targets: string[];
   /** Height limits of the buildings in the cone, when that view is on */
@@ -47,6 +50,8 @@ export default function SkylinePanel({
   result,
   sector,
   autoDirection,
+  widths,
+  onWidth,
   targets,
   limits,
   showLimits,
@@ -214,7 +219,21 @@ export default function SkylinePanel({
           {sector ? (
             <div className="skyline-view">
               <div className="skyline-view-head">
-                <h3>조망 방향 (시야 {sector.width}°)</h3>
+                <h3>조망 방향</h3>
+                <span className="skyline-widths" role="group" aria-label="시야 폭">
+                  {widths.map((w) => (
+                    <button
+                      key={w}
+                      type="button"
+                      className={w === sector.width ? 'active' : undefined}
+                      aria-pressed={w === sector.width}
+                      onClick={() => onWidth(w)}
+                      title="시야 폭"
+                    >
+                      {w}°
+                    </button>
+                  ))}
+                </span>
                 <input
                   type="range"
                   min={0}

@@ -10,6 +10,7 @@ import {
   ROAD_NEAR,
   VIEW_INDICATORS,
   cellValue,
+  indicatorHint,
   type GridBounds,
   type ViewArea,
   type ViewCell,
@@ -37,6 +38,8 @@ interface ViewGridCompareProps {
   margin: number;
   /** Which cells were ranked */
   area: ViewArea;
+  /** Width of the cone of vision (deg) the ridge view was read at */
+  viewWidth: number;
   onPick: (cell: ViewCell) => void;
   onClose: () => void;
 }
@@ -63,6 +66,7 @@ export default function ViewGridCompare({
   roads,
   margin,
   area,
+  viewWidth,
   onPick,
   onClose,
 }: ViewGridCompareProps) {
@@ -218,7 +222,7 @@ export default function ViewGridCompare({
           {indicator.label}
         </text>
         <text y={128} fontSize={12} fill={MUTED}>
-          {indicator.hint}
+          {indicatorHint(indicator.key, viewWidth)}
         </text>
         <g transform={`translate(0 ${MAP_TOP})`}>
           <rect x={offsetX} y={offsetY} width={mapWidth} height={mapHeight} fill="#eef1f4" />
@@ -319,7 +323,7 @@ export default function ViewGridCompare({
             조망 격자 분석: 지표별 좋은 곳과 나쁜 곳
           </text>
           <text x={GAP} y={70} fontSize={13} fill={MUTED}>
-            격자 {plan.cellSize} m · 눈높이 {result.eyeHeight} m · 가장자리 {margin} m 제외
+            격자 {plan.cellSize} m · 눈높이 {result.eyeHeight} m · 시야 {viewWidth}° · 가장자리 {margin} m 제외
             {area === 'flat' && ` · 평지만(반경 ${FLAT_RADIUS} m 기복 ${FLAT_MAX_RELIEF} m 이하)`}
             {area === 'built' &&
               ` · 시가지만(기복 ${FLAT_MAX_RELIEF} m 이하, 반경 ${BUILT_RADIUS} m 건폐율 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상 또는 도로 ${ROAD_NEAR} m 이내)`}{' '}

@@ -13,13 +13,23 @@ import { floodScreening, type FloodClass } from '@/lib/flood-risk';
 import { submergedCells } from '@/lib/water-level';
 import { findEvacuationRoute, type EvacuationRoute, type Shelter } from '@/lib/evacuation';
 import { AZIMUTH_BINS, EYE_HEIGHT, analyzeSkyline, type SkylineResult } from '@/lib/skyline';
-import { VIEW_WIDTH, bestSector, heightLimits, inSector, sectorOf, type HeightLimits, type ViewSector } from '@/lib/view-sector';
+import {
+  VIEW_WIDTH,
+  VIEW_WIDTHS,
+  bestSector,
+  heightLimits,
+  inSector,
+  sectorOf,
+  type HeightLimits,
+  type ViewSector,
+} from '@/lib/view-sector';
 import SkylinePanel from '@/components/SkylinePanel';
 import ViewpointTable, { type ViewpointRow } from '@/components/ViewpointTable';
 import { VIEWPOINTS, targetsInSector, type NamedViewpoint } from '@/lib/viewpoints';
 import { lonLatToMeters } from '@/lib/geo';
 import {
   analyzeCell,
+  cellAtWidth,
   barBlocks,
   barScale,
   cellValue,
@@ -135,7 +145,7 @@ const VIEW_GRID_SLICE = 32;
 /** Distance (m) kept between the places listed as best or worst, so fine grids do not list neighbours. */
 const VIEW_GRID_PLACE_GAP = 300;
 /** Browser storage key of the last finished run. The suffix changes with the analysis method. */
-const VIEW_GRID_STORE = 'view-grid-result:v2';
+const VIEW_GRID_STORE = 'view-grid-result:v3';
 /**
  * Edge margins (m) on offer. Nothing is modelled beyond the edge, so views from cells near
  * it look more open than they are; those cells are always left out of the ranking, and the
@@ -526,6 +536,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   // Direction of the cone of vision in degrees; null follows the best remaining ridge view
   const [viewAzimuth, setViewAzimuth] = useState<number | null>(null);
   const [showLimits, setShowLimits] = useState(false);
+  // Width of the cone of vision (deg), shared by the single viewpoint and the view grid
+  const [viewWidth, setViewWidth] = useState(VIEW_WIDTH);
   // Height of the eye above the ground at the viewpoint (m)
   const [eyeHeight, setEyeHeight] = useState(EYE_HEIGHT);
   // Latest analysis, so a scene rebuild keeps its tints
@@ -593,11 +605,11 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     [viewpoint, buildings, elevation, eyeHeight],
   );
   // The cone of vision: the direction the user chose, otherwise the one that keeps the most ridge
-  const autoSector = useMemo(() => (skyline ? bestSector(skyline) : null), [skyline]);
+  const autoSector = useMemo(() => (skyline ? bestSector(skyline, viewWidth) : null), [skyline, viewWidth]);
   const sector = useMemo(() => {
     if (!skyline) return null;
-    return viewAzimuth === null ? autoSector : sectorOf(skyline, viewAzimuth, VIEW_WIDTH);
-  }, [skyline, viewAzimuth, autoSector]);
+    return viewAzimuth === null ? autoSector : sectorOf(skyline, viewAzimuth, viewWidth);
+  }, [skyline, viewAzimuth, autoSector, viewWidth]);
   const limits = useMemo(
     () => (skyline && sector && showLimits ? heightLimits(skyline, buildings, elevation ?? null, sector) : null),
     [skyline, sector, showLimits, buildings, elevation],
@@ -622,7 +634,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     if (!tableOpen || elevation === undefined) return [];
     return VIEWPOINTS.map((v) => {
       const result = analyzeSkyline([v.x, v.z], buildings, elevation ?? null, eyeHeight);
-      const best = bestSector(result);
+      const best = bestSector(result, viewWidth);
       const bestLimits = best ? heightLimits(result, buildings, elevation ?? null, best) : null;
       return {
         viewpoint: v,
@@ -636,7 +648,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tableOpen, buildings, elevation, buildingNameById, eyeHeight]);
+  }, [tableOpen, buildings, elevation, buildingNameById, eyeHeight, viewWidth]);
 
   // View grid: the same analysis repeated over a grid, to find the best and worst standing points
   const bounds = useMemo(() => computeBounds(buildings, roads), [buildings, roads]);
@@ -785,13 +797,21 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     }
     setGridResult(stored);
   }, [gridSignature]);
+  // The result as shown: its directional measures taken at the chosen cone width
+  const gridShown = useMemo(
+    () =>
+      gridResult && viewWidth !== VIEW_WIDTH
+        ? { ...gridResult, cells: gridResult.cells.map((cell) => cellAtWidth(cell, viewWidth)) }
+        : gridResult,
+    [gridResult, viewWidth],
+  );
   // Terrain relief and building coverage around each standing point, worked out once per result
   const gridSettings = useMemo(() => {
     const settings = new Map<ViewCell, CellSetting>();
-    if (!gridResult) return settings;
+    if (!gridShown) return settings;
     const coverageAt = coverageLookup(buildings);
     const roadAt = roadDistanceLookup(roads);
-    for (const cell of gridResult.cells) {
+    for (const cell of gridShown.cells) {
       if (!cell.point) continue;
       const [x, z] = cell.point;
       settings.set(cell, {
@@ -801,10 +821,10 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       });
     }
     return settings;
-  }, [gridResult, buildings, roads, elevation]);
+  }, [gridShown, buildings, roads, elevation]);
   // Every indicator is ranked over the same cells, so the three results can be shown together
   const gridRankings = useMemo(() => {
-    if (!gridResult) return null;
+    if (!gridShown) return null;
     const exclude = (cell: ViewCell): ExcludeReason | null => {
       if (
         gridMargin > 0 &&
@@ -824,18 +844,18 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       return null;
     };
     // Listed places stay a set distance apart whatever the cell size, and never closer than three cells
-    const separation = Math.max(3, Math.ceil(VIEW_GRID_PLACE_GAP / gridResult.plan.cellSize));
-    const rank = (indicator: ViewIndicator) => rankCells(gridResult.cells, indicator, { exclude, separation });
+    const separation = Math.max(3, Math.ceil(VIEW_GRID_PLACE_GAP / gridShown.plan.cellSize));
+    const rank = (indicator: ViewIndicator) => rankCells(gridShown.cells, indicator, { exclude, separation });
     return { ridgeView: rank('ridgeView'), ridgeVisibility: rank('ridgeVisibility'), skyOpenness: rank('skyOpenness') };
-  }, [gridResult, gridMargin, bounds, gridArea, gridSettings]);
+  }, [gridShown, gridMargin, bounds, gridArea, gridSettings]);
   const gridRanking = gridRankings ? gridRankings[gridIndicator] : null;
   // The CSV of a finished run is saved once its rankings exist
   useEffect(() => {
-    if (!gridSavePending.current || !gridResult || !gridRankings) return;
+    if (!gridSavePending.current || !gridShown || !gridRankings) return;
     gridSavePending.current = false;
-    downloadGridCsv(gridResult, gridRankings, gridSettings);
+    downloadGridCsv(gridShown, gridRankings, gridSettings, viewWidth);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gridResult, gridRankings]);
+  }, [gridShown, gridRankings]);
   // Opening the page with ?grid=run starts the analysis straight away
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get('grid') !== 'run') return;
@@ -845,11 +865,11 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   }, []);
   useEffect(() => {
     gridViewRef.current =
-      gridOpen && gridResult && gridRanking
-        ? { result: gridResult, indicator: gridIndicator, ranking: gridRanking, display: gridDisplay, steps: gridSteps }
+      gridOpen && gridShown && gridRanking
+        ? { result: gridShown, indicator: gridIndicator, ranking: gridRanking, display: gridDisplay, steps: gridSteps }
         : null;
     viewRef.current?.applyViewGrid(gridViewRef.current);
-  }, [gridOpen, gridResult, gridRanking, gridIndicator, gridDisplay, gridSteps]);
+  }, [gridOpen, gridShown, gridRanking, gridIndicator, gridDisplay, gridSteps]);
   const stopGrid = () => {
     setGridRun(null);
     setGridProgress(null);
@@ -1946,8 +1966,11 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           steps={gridSteps}
           onSteps={setGridSteps}
           progress={gridProgress}
-          result={gridResult}
+          result={gridShown}
           rankings={gridRankings}
+          viewWidth={viewWidth}
+          viewWidths={VIEW_WIDTHS}
+          onViewWidth={setViewWidth}
           autoSave={gridAutoSave}
           onAutoSave={setGridAutoSave}
           margins={gridMargins}
@@ -1970,9 +1993,10 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           }}
         />
       )}
-      {gridOpen && compareOpen && gridResult && gridRankings && (
+      {gridOpen && compareOpen && gridShown && gridRankings && (
         <ViewGridCompare
-          result={gridResult}
+          result={gridShown}
+          viewWidth={viewWidth}
           rankings={gridRankings}
           bounds={bounds}
           roads={roads}
@@ -1993,6 +2017,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           result={skyline}
           sector={sector}
           autoDirection={viewAzimuth === null}
+          widths={VIEW_WIDTHS}
+          onWidth={setViewWidth}
           targets={sector ? targetsInSector(skyline.viewpoint, sector) : []}
           limits={limits}
           showLimits={showLimits}

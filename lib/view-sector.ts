@@ -11,6 +11,12 @@ import type { Building } from './types';
 
 /** Width of the cone of vision in degrees, roughly what a person takes in without turning. */
 export const VIEW_WIDTH = 60;
+/**
+ * Widths on offer. 60° is the cone of vision of perspective drawing, a convention rather than
+ * a limit of the eye, so the narrower and wider cones are there to test how much the results
+ * depend on it.
+ */
+export const VIEW_WIDTHS = [40, 60, 90];
 
 const RAD = Math.PI / 180;
 const COMPASS = ['북', '북동', '동', '남동', '남', '남서', '서', '북서'];
@@ -47,14 +53,21 @@ function normalize(azimuth: number): number {
 }
 
 /** True when bin `i` lies inside the cone. */
-export function inSector(sector: ViewSector, i: number): boolean {
+export function inSector(sector: Pick<ViewSector, 'firstBin' | 'binCount'>, i: number): boolean {
   return (((i - sector.firstBin) % AZIMUTH_BINS) + AZIMUTH_BINS) % AZIMUTH_BINS < sector.binCount;
+}
+
+/** The azimuth bins a cone covers: its first bin and how many follow. */
+export function sectorSpan(center: number, width = VIEW_WIDTH): Pick<ViewSector, 'firstBin' | 'binCount'> {
+  return {
+    firstBin: binOf(normalize(center - width / 2)),
+    binCount: Math.max(1, Math.round((width / 360) * AZIMUTH_BINS)),
+  };
 }
 
 /** Skyline measures restricted to the cone centred on `center`. */
 export function sectorOf(result: SkylineResult, center: number, width = VIEW_WIDTH): ViewSector {
-  const binCount = Math.max(1, Math.round((width / 360) * AZIMUTH_BINS));
-  const firstBin = binOf(normalize(center - width / 2));
+  const { firstBin, binCount } = sectorSpan(center, width);
   const intrudingIds = new Set<string>();
   let ridgeBins = 0;
   let visibleRidgeBins = 0;
