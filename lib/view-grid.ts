@@ -1,5 +1,5 @@
 import { elevationAt, type ElevationGrid } from './elevation';
-import { analyzeSkyline } from './skyline';
+import { analyzeSkyline, type SkylineResult } from './skyline';
 import type { Building, Road } from './types';
 import { VIEW_WIDTH, VIEW_WIDTHS, bestSector, sectorSpan } from './view-sector';
 import { targetsInSector } from './viewpoints';
@@ -83,6 +83,143 @@ export interface ViewCell {
    * preservation]. The fields above hold the default width; cellAtWidth swaps another in.
    */
   widths?: Record<number, [number, number | null, number]>;
+  /** What hides the ridge around this point; absent in results from before this was recorded */
+  blockers?: CellBlockers;
+}
+
+/** Upper edges (m) of the classes the nearest hiding building is sorted into, by distance and by height. */
+export const BLOCKER_DISTANCE_EDGES = [10, 20, 30, 50, 75, 100, 150, 200, 300, 500];
+export const BLOCKER_HEIGHT_EDGES = [6, 9, 12, 15, 20, 30, 45, 60];
+
+/**
+ * The buildings that hide the ridge from one standing point, counted over the directions
+ * that have a ridge. For each hidden direction the nearest building that rises above the
+ * ridge on its own is taken as the one that hides it.
+ */
+export interface CellBlockers {
+  /** Directions with a ridge, and those of them where a building rises above it */
+  ridgeBins: number;
+  blocked: number;
+  /** Hidden directions where no building beyond BLOCKER_NEAR rises above the ridge */
+  nearOnly: number;
+  /** Hidden directions where a building at least BLOCKER_TALL high rises above the ridge */
+  tall: number;
+  /** Median distance to the nearest hiding building (m) and its median height (m) */
+  distance: number | null;
+  height: number | null;
+  /** Hidden directions per class of that distance and of that height (one more class than edges) */
+  byDistance: number[];
+  byHeight: number[];
+}
+
+const classOf = (value: number, edges: number[]) => {
+  const i = edges.findIndex((edge) => value <= edge);
+  return i < 0 ? edges.length : i;
+};
+
+const median = (values: number[]) => {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+};
+
+function blockersOf(result: SkylineResult): CellBlockers {
+  const byDistance = new Array<number>(BLOCKER_DISTANCE_EDGES.length + 1).fill(0);
+  const byHeight = new Array<number>(BLOCKER_HEIGHT_EDGES.length + 1).fill(0);
+  const distances: number[] = [];
+  const heights: number[] = [];
+  let ridgeBins = 0;
+  let nearOnly = 0;
+  let tall = 0;
+  for (const bin of result.bins) {
+    if (!bin.ridge) continue;
+    ridgeBins++;
+    if (!Number.isFinite(bin.blockerDistance)) continue;
+    distances.push(bin.blockerDistance);
+    heights.push(bin.blockerHeight);
+    byDistance[classOf(bin.blockerDistance, BLOCKER_DISTANCE_EDGES)]++;
+    byHeight[classOf(bin.blockerHeight, BLOCKER_HEIGHT_EDGES)]++;
+    if (!bin.blockedBeyondNear) nearOnly++;
+    if (bin.blockedByTall) tall++;
+  }
+  return {
+    ridgeBins,
+    blocked: distances.length,
+    nearOnly,
+    tall,
+    distance: median(distances),
+    height: median(heights),
+    byDistance,
+    byHeight,
+  };
+}
+
+/** The hiding buildings of many cells added up, with the shares a reader would quote. */
+export interface BlockerSummary {
+  /** Cells that carry the record */
+  cells: number;
+  ridgeBins: number;
+  blocked: number;
+  nearOnly: number;
+  tall: number;
+  byDistance: number[];
+  byHeight: number[];
+  /** Class holding the median over all hidden directions, as [lower, upper] (m); null when nothing is hidden */
+  medianDistance: [number, number | null] | null;
+  medianHeight: [number, number | null] | null;
+}
+
+/**
+ * The class that holds the median of classed counts, as [lower, upper] in metres. The upper
+ * bound is null in the open last class. Only the class is known, not where in it the median falls.
+ */
+function medianClass(counts: number[], edges: number[]): [number, number | null] | null {
+  const total = counts.reduce((sum, n) => sum + n, 0);
+  if (total === 0) return null;
+  let seen = 0;
+  for (let i = 0; i < counts.length; i++) {
+    seen += counts[i];
+    if (seen >= total / 2) return [i === 0 ? 0 : edges[i - 1], i < edges.length ? edges[i] : null];
+  }
+  return null;
+}
+
+export function summarizeBlockers(cells: ViewCell[]): BlockerSummary | null {
+  const summary: BlockerSummary = {
+    cells: 0,
+    ridgeBins: 0,
+    blocked: 0,
+    nearOnly: 0,
+    tall: 0,
+    byDistance: new Array<number>(BLOCKER_DISTANCE_EDGES.length + 1).fill(0),
+    byHeight: new Array<number>(BLOCKER_HEIGHT_EDGES.length + 1).fill(0),
+    medianDistance: null,
+    medianHeight: null,
+  };
+  for (const cell of cells) {
+    const b = cell.blockers;
+    if (!b) continue;
+    summary.cells++;
+    summary.ridgeBins += b.ridgeBins;
+    summary.blocked += b.blocked;
+    summary.nearOnly += b.nearOnly;
+    summary.tall += b.tall;
+    b.byDistance.forEach((n, i) => (summary.byDistance[i] += n));
+    b.byHeight.forEach((n, i) => (summary.byHeight[i] += n));
+  }
+  if (summary.cells === 0) return null;
+  summary.medianDistance = medianClass(summary.byDistance, BLOCKER_DISTANCE_EDGES);
+  summary.medianHeight = medianClass(summary.byHeight, BLOCKER_HEIGHT_EDGES);
+  return summary;
+}
+
+/** Share of the classed counts at or below a limit that is one of the class edges. */
+export function shareUpTo(counts: number[], edges: number[], limit: number): number {
+  const total = counts.reduce((sum, n) => sum + n, 0);
+  if (total === 0) return 0;
+  const last = edges.indexOf(limit);
+  return counts.slice(0, last + 1).reduce((sum, n) => sum + n, 0) / total;
 }
 
 /** The same cell with its directional measures taken at another cone width, when it has them. */
@@ -208,6 +345,7 @@ export function analyzeCell(
       : [0, null, 0];
   }
   const best = bestSector(result, VIEW_WIDTH);
+  cell.blockers = blockersOf(result);
   cell.skyOpenness = result.metrics.skyOpenness;
   cell.intrudingCount = result.metrics.intrudingCount;
   if (result.bins.some((b) => b.ridge)) {

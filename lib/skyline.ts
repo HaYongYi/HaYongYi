@@ -24,6 +24,12 @@ export const RIDGE_MIN_ANGLE = 1;
  * ridge. Nearer than that it is the slope the viewer stands on, not a mountain in the view.
  */
 export const RIDGE_MIN_DISTANCE = 500;
+/**
+ * What hides the ridge is sorted by these two limits: a building within BLOCKER_NEAR (m) is
+ * "right in front", and one at least BLOCKER_TALL (m) high, about ten storeys, is a tall one.
+ */
+export const BLOCKER_NEAR = 100;
+export const BLOCKER_TALL = 30;
 /** Intrusion runs no wider than this (deg) count as solitary, wider ones as clustered. */
 const SOLITARY_MAX_WIDTH = 3;
 /** Minimum prominence (deg) for a bump in the silhouette to count as a peak. */
@@ -38,6 +44,16 @@ export interface SkylineBin {
   building: number;
   /** Building that forms the silhouette in this bin */
   buildingId: string | null;
+  /**
+   * The nearest building that rises above the terrain line here on its own: its distance (m)
+   * and its height above its ground (m). Infinity and 0 when no building does.
+   */
+  blockerDistance: number;
+  blockerHeight: number;
+  /** True when some building beyond BLOCKER_NEAR also rises above the terrain line here */
+  blockedBeyondNear: boolean;
+  /** True when some building at least BLOCKER_TALL high rises above the terrain line here */
+  blockedByTall: boolean;
 }
 
 export interface SkylineMetrics {
@@ -178,9 +194,20 @@ export function footprintSpan(b: Building, vx: number, vz: number): FootprintSpa
   };
 }
 
+interface BuildingProfile {
+  angles: number[];
+  ids: (string | null)[];
+  blockerDistance: number[];
+  blockerHeight: number[];
+  beyondNear: boolean[];
+  tall: boolean[];
+}
+
 /**
  * Fills the building silhouette: for each building in range, the azimuth span of its
- * footprint box and the elevation angle of its top at the nearest point of the box.
+ * footprint box and the elevation angle of its top at the nearest point of the box. Against
+ * the terrain line it also notes, per direction, which buildings rise above that line on
+ * their own: the nearest one, whether a distant one does, and whether a tall one does.
  */
 function buildingProfile(
   buildings: Building[],
@@ -188,9 +215,14 @@ function buildingProfile(
   vx: number,
   vz: number,
   eyeY: number,
-): { angles: number[]; ids: (string | null)[] } {
+  terrain: number[],
+): BuildingProfile {
   const angles = new Array<number>(AZIMUTH_BINS).fill(-90);
   const ids = new Array<string | null>(AZIMUTH_BINS).fill(null);
+  const blockerDistance = new Array<number>(AZIMUTH_BINS).fill(Infinity);
+  const blockerHeight = new Array<number>(AZIMUTH_BINS).fill(0);
+  const beyondNear = new Array<boolean>(AZIMUTH_BINS).fill(false);
+  const tall = new Array<boolean>(AZIMUTH_BINS).fill(false);
 
   for (const b of buildings) {
     const span = footprintSpan(b, vx, vz);
@@ -204,9 +236,17 @@ function buildingProfile(
         angles[i] = angle;
         ids[i] = b.id;
       }
+      if (angle > terrain[i]) {
+        if (span.nearest < blockerDistance[i]) {
+          blockerDistance[i] = span.nearest;
+          blockerHeight[i] = b.height;
+        }
+        if (span.nearest > BLOCKER_NEAR) beyondNear[i] = true;
+        if (b.height >= BLOCKER_TALL) tall[i] = true;
+      }
     }
   }
-  return { angles, ids };
+  return { angles, ids, blockerDistance, blockerHeight, beyondNear, tall };
 }
 
 function countPeaks(values: number[]): number {
@@ -230,13 +270,18 @@ export function analyzeSkyline(
   const eyeY = elevationAt(grid, vx, vz) + eyeHeight;
 
   const terrain = terrainProfile(grid, vx, vz, eyeY);
-  const { angles, ids } = buildingProfile(buildings, grid, vx, vz, eyeY);
+  const profile = buildingProfile(buildings, grid, vx, vz, eyeY, terrain.angles);
+  const { angles, ids } = profile;
 
   const bins: SkylineBin[] = terrain.angles.map((t, i) => ({
     terrain: t,
     ridge: terrain.ridge[i],
     building: angles[i],
     buildingId: ids[i],
+    blockerDistance: profile.blockerDistance[i],
+    blockerHeight: profile.blockerHeight[i],
+    blockedBeyondNear: profile.beyondNear[i],
+    blockedByTall: profile.tall[i],
   }));
 
   const visibleIds = new Set<string>();

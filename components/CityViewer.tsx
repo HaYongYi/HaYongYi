@@ -146,7 +146,7 @@ const VIEW_GRID_SLICE = 32;
 /** Distance (m) kept between the places listed as best or worst, so fine grids do not list neighbours. */
 const VIEW_GRID_PLACE_GAP = 300;
 /** Browser storage key of the last finished run. The suffix changes with the analysis method. */
-const VIEW_GRID_STORE = 'view-grid-result:v3';
+const VIEW_GRID_STORE = 'view-grid-result:v4';
 /**
  * Edge margins (m) on offer. Nothing is modelled beyond the edge, so views from cells near
  * it look more open than they are; those cells are always left out of the ranking, and the

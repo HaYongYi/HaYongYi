@@ -8,11 +8,15 @@ import {
   FLAT_MAX_RELIEF,
   FLAT_RADIUS,
   ROAD_NEAR,
+  BLOCKER_DISTANCE_EDGES,
+  BLOCKER_HEIGHT_EDGES,
   RELIEF_LIMITS,
   VIEW_INDICATORS,
   barScale,
   indicatorHint,
   placeLabel,
+  shareUpTo,
+  summarizeBlockers,
   cellValue,
   type CellSetting,
   type ExcludeReason,
@@ -22,6 +26,7 @@ import {
   type ViewIndicator,
   type ViewRanking,
 } from '@/lib/view-grid';
+import { BLOCKER_NEAR, BLOCKER_TALL } from '@/lib/skyline';
 import { VIEW_WIDTHS, compassName } from '@/lib/view-sector';
 
 /** Colour ramp of the grid cells, worst to best. Dark is a poor view, bright a good one. */
@@ -120,6 +125,35 @@ interface ViewGridPanelProps {
 
 const km = (meters: number) => (meters / 1000).toFixed(1);
 
+const classLabels = (edges: number[]) => [...edges.map((edge) => `${edge} m 이하`), `${edges[edges.length - 1]} m 초과`];
+const BLOCKER_COLUMNS = [
+  '능선 방위(°)',
+  '가려진 능선 방위(°)',
+  '가림 건물 거리 중앙값(m)',
+  '가림 건물 높이 중앙값(m)',
+  `${BLOCKER_NEAR} m 안 건물만 가린 방위(°)`,
+  `${BLOCKER_TALL} m 이상 건물도 가린 방위(°)`,
+  ...classLabels(BLOCKER_DISTANCE_EDGES).map((label) => `가림 거리 ${label}(°)`),
+  ...classLabels(BLOCKER_HEIGHT_EDGES).map((label) => `가림 높이 ${label}(°)`),
+];
+function blockerValues(cell: ViewCell): (string | number)[] {
+  const b = cell.blockers;
+  if (!b) return BLOCKER_COLUMNS.map(() => '');
+  return [
+    b.ridgeBins,
+    b.blocked,
+    b.distance === null ? '' : b.distance.toFixed(0),
+    b.height === null ? '' : b.height.toFixed(0),
+    b.nearOnly,
+    b.tall,
+    ...b.byDistance,
+    ...b.byHeight,
+  ];
+}
+const percent = (share: number) => `${(share * 100).toFixed(0)}%`;
+const range = (bounds: [number, number | null] | null) =>
+  bounds === null ? '-' : bounds[1] === null ? `${bounds[0]} m 초과` : `${bounds[0]}–${bounds[1]} m`;
+
 const EXCLUDE_LABELS: Record<ExcludeReason, string> = {
   edge: '가장자리 제외',
   slope: '산자락 제외',
@@ -161,6 +195,8 @@ function toCsv(
     '가까운 건물',
     // Every cone width side by side, for checking how much the results depend on it
     ...VIEW_WIDTHS.flatMap((w) => [`능선 조망 시야 ${w}°(°)`, `최적 방향 시야 ${w}°(°)`]),
+    // What hides the ridge: counts are directions (1° each) among those that have a ridge
+    ...BLOCKER_COLUMNS,
     ...VIEW_INDICATORS.map((i) => `순위: ${i.label}`),
     '비고',
   ];
@@ -197,13 +233,14 @@ function toCsv(
             const at = cell.widths?.[w];
             return at ? [at[0].toFixed(2), at[1] === null ? '' : at[1].toFixed(0)] : ['', ''];
           }),
+          ...blockerValues(cell),
           ...ranks.map((rank) => rank.get(cell) ?? ''),
           note,
         ]
       : [
           result.eyeHeight,
           viewWidth,
-          ...Array(13 + VIEW_WIDTHS.length * 2).fill(''),
+          ...Array(13 + VIEW_WIDTHS.length * 2 + BLOCKER_COLUMNS.length).fill(''),
           ...ranks.map(() => ''),
           '건물로 덮임',
         ];
@@ -292,6 +329,8 @@ export default function ViewGridPanel({
   const edgeCount = reasons.filter((r) => r === 'edge').length;
   const slopeCount = reasons.filter((r) => r === 'slope').length;
   const openCount = reasons.filter((r) => r === 'open').length;
+  // The buildings that hide the ridge, added up over the cells being compared
+  const blockers = ranking ? summarizeBlockers(ranking.ranked) : null;
   const stale = result !== null && (result.eyeHeight !== eyeHeight || result.plan.cellSize !== cellSize);
 
   const row = (cell: ViewCell, i: number, kind: 'best' | 'worst') => (
@@ -568,6 +607,34 @@ export default function ViewGridPanel({
                   <ol className="view-grid-list">{ranking.worst.map((cell, i) => row(cell, i, 'worst'))}</ol>
                 </>
               )}
+            </>
+          )}
+          {blockers && blockers.blocked > 0 && (
+            <>
+              <h3>능선을 가리는 건물</h3>
+              <ul className="view-grid-facts">
+                <li>
+                  능선이 있는 방위 가운데 <b>{percent(blockers.blocked / blockers.ridgeBins)}</b>가 건물에 가려 있다.
+                </li>
+                <li>
+                  가리는 건물까지의 거리는 중앙값이 <b>{range(blockers.medianDistance)}</b> 구간에 있다. 50 m 안이{' '}
+                  <b>{percent(shareUpTo(blockers.byDistance, BLOCKER_DISTANCE_EDGES, 50))}</b>, {BLOCKER_NEAR} m 안이{' '}
+                  <b>{percent(shareUpTo(blockers.byDistance, BLOCKER_DISTANCE_EDGES, BLOCKER_NEAR))}</b>.
+                </li>
+                <li>
+                  그 건물의 높이는 중앙값이 <b>{range(blockers.medianHeight)}</b> 구간에 있다. 12 m(4층) 이하가{' '}
+                  <b>{percent(shareUpTo(blockers.byHeight, BLOCKER_HEIGHT_EDGES, 12))}</b>, {BLOCKER_TALL} m 미만이{' '}
+                  <b>{percent(shareUpTo(blockers.byHeight, BLOCKER_HEIGHT_EDGES, BLOCKER_TALL))}</b>.
+                </li>
+                <li>
+                  {BLOCKER_NEAR} m 안의 건물만 없으면 보일 방위가 <b>{percent(blockers.nearOnly / blockers.blocked)}</b>,{' '}
+                  {BLOCKER_TALL} m 이상 건물도 가리는 방위가 <b>{percent(blockers.tall / blockers.blocked)}</b>.
+                </li>
+              </ul>
+              <p className="view-grid-note">
+                가려진 방위마다, 혼자서도 능선 위로 솟는 건물 가운데 가장 가까운 것을 "가리는 건물"로 셌습니다. 지금
+                비교 중인 칸 {blockers.cells.toLocaleString()}개의 합계입니다.
+              </p>
             </>
           )}
           <div className="view-grid-run">

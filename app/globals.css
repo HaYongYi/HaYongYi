@@ -945,3 +945,17 @@ body {
   color: var(--text);
   font-weight: 600;
 }
+
+.view-grid-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 16px;
+  font-size: 0.76rem;
+  line-height: 1.45;
+}
+
+.view-grid-facts b {
+  font-variant-numeric: tabular-nums;
+}
