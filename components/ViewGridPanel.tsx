@@ -26,6 +26,7 @@ import {
   type ViewCell,
   type ViewIndicator,
   type ViewRanking,
+  type ViewZone,
 } from '@/lib/view-grid';
 import { BLOCKER_NEAR, BLOCKER_TALL } from '@/lib/skyline';
 import { VIEW_WIDTHS, compassName } from '@/lib/view-sector';
@@ -104,6 +105,16 @@ interface ViewGridPanelProps {
   stepChoices: number[];
   steps: number;
   onSteps: (steps: number) => void;
+  /** Share of the ranked cells outlined as zones (null hides them), the shares on offer, and the zones found */
+  zoneShare: number | null;
+  zoneShares: number[];
+  onZoneShare: (share: number | null) => void;
+  zones: { threshold: number; zones: { zone: ViewZone; rank: number; name: string }[] } | null;
+  /** How many of the zones carry a label on the map */
+  zoneLabels: number;
+  /** Whether buildings fade while the grid is shown */
+  fade: boolean;
+  onFade: (on: boolean) => void;
   progress: ViewGridProgress | null;
   result: ViewGridResult | null;
   rankings: ViewRankings | null;
@@ -301,6 +312,13 @@ export default function ViewGridPanel({
   stepChoices,
   steps,
   onSteps,
+  zoneShare,
+  zoneShares,
+  onZoneShare,
+  zones,
+  zoneLabels,
+  fade,
+  onFade,
   progress,
   result,
   rankings,
@@ -552,6 +570,29 @@ export default function ViewGridPanel({
               </div>
             </div>
           )}
+          <div className="view-grid-field">
+            <span>권역</span>
+            <div className="view-grid-choices">
+              <button type="button" className={zoneShare === null ? 'active' : undefined} aria-pressed={zoneShare === null} onClick={() => onZoneShare(null)}>
+                끔
+              </button>
+              {zoneShares.map((share) => (
+                <button
+                  key={share}
+                  type="button"
+                  className={share === zoneShare ? 'active' : undefined}
+                  aria-pressed={share === zoneShare}
+                  onClick={() => onZoneShare(share)}
+                >
+                  상위 {Math.round(share * 100)}%
+                </button>
+              ))}
+            </div>
+          </div>
+          <label className="view-grid-check">
+            <input type="checkbox" checked={fade} onChange={(event) => onFade(event.target.checked)} />
+            건물 흐리게
+          </label>
           <p className="view-grid-note">
             {display === 'bars'
               ? `건물 위에 띄운 반투명 막대입니다. 블록 한 개가 ${blockLabel}이고, 값이 0이면 판만 남습니다. 막대를 누르면 그 칸의 스카이라인을 분석합니다.`
@@ -650,6 +691,35 @@ export default function ViewGridPanel({
                   <ol className="view-grid-list">{ranking.worst.map((cell, i) => row(cell, i, 'worst'))}</ol>
                 </>
               )}
+            </>
+          )}
+          {zones && (
+            <>
+              <h3>조망이 좋은 권역</h3>
+              {zones.zones.length === 0 ? (
+                <p className="view-grid-note">이 조건에서 권역으로 묶이는 칸이 없습니다.</p>
+              ) : (
+                <ol className="view-grid-list">
+                  {zones.zones.slice(0, zoneLabels).map(({ zone, rank, name }) => (
+                    <li key={`${zone.peak.col}-${zone.peak.row}`}>
+                      <button type="button" onClick={() => onPick(zone.peak)} title="클릭하면 권역에서 값이 가장 높은 지점의 스카이라인을 분석합니다">
+                        <span className="view-grid-rank zone">{String.fromCharCode(64 + rank)}</span>
+                        <span className="view-grid-value">{format(zone.mean)}</span>
+                        <span className="view-grid-where">
+                          {name && <b className="view-grid-place">{name}</b>}
+                          {(zone.area / 10000).toFixed(1)} ha · 최고 {format(zone.max)}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ol>
+              )}
+              <p className="view-grid-note">
+                비교 중인 칸 가운데 값이 상위 {Math.round((zoneShare ?? 0) * 100)}%({format(zones.threshold)} 이상)이면서
+                서로 붙어 있는 칸을 한 권역으로 묶었습니다. 1 ha보다 작은 덩어리는 뺐고, 값의 합이 큰 순서입니다. 모두{' '}
+                {zones.zones.length}곳이며 지도에는 테두리로, 위 {Math.min(zoneLabels, zones.zones.length)}곳은 이름표로
+                표시합니다. 숫자는 권역 평균입니다.
+              </p>
             </>
           )}
           {loss && (

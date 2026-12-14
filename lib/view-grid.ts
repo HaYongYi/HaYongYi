@@ -721,3 +721,87 @@ export function rankCells(cells: ViewCell[], indicator: ViewIndicator, options: 
     mean: values.length > 0 ? values.reduce((sum, v) => sum + v, 0) / values.length : 0,
   };
 }
+
+/**
+ * Zones: neighbouring cells that all rank in the top share of an indicator are read as one
+ * place, so the map can outline "where the view is" instead of leaving thousands of cells
+ * to the eye. ZONE_SHARES are the shares on offer; a zone smaller than ZONE_MIN_AREA (m²)
+ * is a stray cell and is dropped.
+ */
+export const ZONE_SHARES = [0.05, 0.1, 0.2];
+export const ZONE_MIN_AREA = 10000;
+
+export interface ViewZone {
+  cells: ViewCell[];
+  /** Cell with the highest value, which gives the zone its name */
+  peak: ViewCell;
+  mean: number;
+  max: number;
+  /** Ground area (m²) */
+  area: number;
+  /** Outer edges of the zone as [x1, z1, x2, z2], one per cell side that faces outward */
+  outline: [number, number, number, number][];
+}
+
+export interface ViewZones {
+  /** Lowest value a cell needs to belong to a zone */
+  threshold: number;
+  /** Largest total value first */
+  zones: ViewZone[];
+}
+
+export function findZones(ranking: ViewRanking, indicator: ViewIndicator, cellSize: number, share: number): ViewZones {
+  const { ranked, min, max } = ranking;
+  if (ranked.length === 0 || max <= min) return { threshold: max, zones: [] };
+  const value = (c: ViewCell) => cellValue(c, indicator) as number;
+  const threshold = value(ranked[Math.min(ranked.length - 1, Math.max(0, Math.ceil(ranked.length * share) - 1))]);
+  const key = (col: number, row: number) => `${col},${row}`;
+  // Cells at the lowest value are never part of a zone, however large the share
+  const open = new Map<string, ViewCell>();
+  for (const cell of ranked) {
+    if (value(cell) < threshold || value(cell) <= min) break;
+    open.set(key(cell.col, cell.row), cell);
+  }
+  const minCells = Math.max(1, Math.ceil(ZONE_MIN_AREA / (cellSize * cellSize)));
+  const half = cellSize / 2;
+  const sides: [number, number, number, number, number, number][] = [
+    [-1, 0, -half, -half, -half, half],
+    [1, 0, half, -half, half, half],
+    [0, -1, -half, -half, half, -half],
+    [0, 1, -half, half, half, half],
+  ];
+  const zones: ViewZone[] = [];
+  for (const start of [...open.values()]) {
+    if (!open.has(key(start.col, start.row))) continue;
+    open.delete(key(start.col, start.row));
+    const cells = [start];
+    for (let i = 0; i < cells.length; i++) {
+      for (const [dc, dr] of sides) {
+        const next = open.get(key(cells[i].col + dc, cells[i].row + dr));
+        if (!next) continue;
+        open.delete(key(next.col, next.row));
+        cells.push(next);
+      }
+    }
+    if (cells.length < minCells) continue;
+    const inside = new Set(cells.map((c) => key(c.col, c.row)));
+    const outline: ViewZone['outline'] = [];
+    for (const c of cells) {
+      for (const [dc, dr, x1, z1, x2, z2] of sides) {
+        if (!inside.has(key(c.col + dc, c.row + dr))) outline.push([c.cx + x1, c.cz + z1, c.cx + x2, c.cz + z2]);
+      }
+    }
+    const values = cells.map(value);
+    const peak = cells.reduce((best, c) => (value(c) > value(best) ? c : best), cells[0]);
+    zones.push({
+      cells,
+      peak,
+      mean: values.reduce((sum, v) => sum + v, 0) / values.length,
+      max: value(peak),
+      area: cells.length * cellSize * cellSize,
+      outline,
+    });
+  }
+  zones.sort((a, b) => b.mean * b.cells.length - a.mean * a.cells.length);
+  return { threshold, zones };
+}

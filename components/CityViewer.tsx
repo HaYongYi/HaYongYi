@@ -34,6 +34,9 @@ import {
   barBlocks,
   barScale,
   cellValue,
+  findZones,
+  VIEW_INDICATORS,
+  ZONE_SHARES,
   gridDimensions,
   FLAT_MAX_RELIEF,
   coverageLookup,
@@ -47,6 +50,7 @@ import {
   type ExcludeReason,
   type ViewScope,
   type GridPlan,
+  type ViewZone,
   type ViewCell,
   type ViewIndicator,
   type ViewRanking,
@@ -99,6 +103,8 @@ const ROAD_COLOR = '#5d6571';
 const BASEMENT_COLOR = '#6f9bc2';
 const GROUND_OPACITY_WITH_BASEMENT = 0.2;
 const BUILDING_OPACITY_WITH_BASEMENT = 0.3;
+/** With the view grid's "fade buildings" on, the city turns into a faint ghost so the grid reads first. */
+const BUILDING_OPACITY_FADED = 0.14;
 
 /** With the basement view on, buildings and ground turn translucent so underground volumes show through. */
 function setTranslucent(material: THREE.MeshStandardMaterial, on: boolean, opacity: number) {
@@ -167,7 +173,18 @@ interface ViewGridView {
   display: ViewGridDisplay;
   /** Number of steps a bar is cut into */
   steps: number;
+  /** Zones to outline, each with the name shown on its label; empty when zones are off */
+  zones: NamedZone[];
 }
+/** A zone with its rank (1 = largest total value) and the place it is named after. */
+export interface NamedZone {
+  zone: ViewZone;
+  rank: number;
+  name: string;
+}
+/** Zones beyond this many are outlined but carry no label, so the map does not fill with text. */
+const ZONE_LABELS = 8;
+const ZONE_COLOR = '#111827';
 /** Shade of each box face (+x, −x, top, bottom, +z, −z), so unlit bars still read as solids. */
 const BAR_FACE_SHADE = [0.8, 0.8, 1, 0.5, 0.64, 0.64];
 /** Tallest bar as a share of the model's span, and the gap left between neighbouring bars. */
@@ -477,6 +494,8 @@ interface CityView {
   applySkyline: (view: SkylineView | null) => void;
   /** Draws the view grid, or clears it when given null */
   applyViewGrid: (view: ViewGridView | null) => void;
+  /** True while the view grid asks for faded buildings */
+  faded: boolean;
   flyTo: (preset: ViewPreset) => void;
   flyToPoint: (x: number, z: number) => void;
   /** Looks along an azimuth from behind and above a ground point */
@@ -522,7 +541,11 @@ function applyLayers(view: CityView, layers: LayerState, categories: CategorySta
   for (const mesh of view.buildings) {
     const category = mesh.userData.category as BuildingCategory;
     mesh.visible = layers.buildings && categories[category];
-    setTranslucent(mesh.material, layers.basement, BUILDING_OPACITY_WITH_BASEMENT);
+    setTranslucent(
+      mesh.material,
+      layers.basement || view.faded,
+      view.faded ? BUILDING_OPACITY_FADED : BUILDING_OPACITY_WITH_BASEMENT,
+    );
   }
   setTranslucent(view.ground.material as THREE.MeshStandardMaterial, layers.basement, GROUND_OPACITY_WITH_BASEMENT);
   if (view.relief) setTranslucent(view.relief.material as THREE.MeshStandardMaterial, layers.basement, GROUND_OPACITY_WITH_BASEMENT);
@@ -675,6 +698,10 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   // Tiles on the ground, or a bar chart floating above the roofs where buildings would hide them
   const [gridDisplay, setGridDisplay] = useState<ViewGridDisplay>('bars');
   const [gridSteps, setGridSteps] = useState(BAR_STEPS[0]);
+  // Share of the ranked cells that count as a zone (null hides the zones), and whether buildings fade
+  const [gridZoneShare, setGridZoneShare] = useState<number | null>(0.1);
+  const [gridFade, setGridFade] = useState(false);
+  const gridFadeRef = useRef(false);
   // Which cells are ranked: all, flat ground only, or flat ground that is built up
   const [gridScope, setGridScope] = useState<ViewScope>({ maxRelief: null, builtOnly: false });
   // The three indicators side by side; opens by itself when a run finishes
@@ -867,6 +894,16 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     return { ridgeView: rank('ridgeView'), ridgeVisibility: rank('ridgeVisibility'), skyOpenness: rank('skyOpenness') };
   }, [gridShown, gridMargin, bounds, gridScope, gridSettings]);
   const gridRanking = gridRankings ? gridRankings[gridIndicator] : null;
+  const gridZones = useMemo(() => {
+    if (!gridShown || !gridRanking || gridZoneShare === null) return null;
+    const found = findZones(gridRanking, gridIndicator, gridShown.plan.cellSize, gridZoneShare);
+    const zones: NamedZone[] = found.zones.map((zone, i) => {
+      const setting = gridSettings.get(zone.peak);
+      const name = setting?.landmark || setting?.roadName || (zone.peak.targets[0] ? `${zone.peak.targets[0]} 쪽` : '');
+      return { zone, rank: i + 1, name };
+    });
+    return { threshold: found.threshold, zones };
+  }, [gridShown, gridRanking, gridIndicator, gridZoneShare, gridSettings]);
   // The CSV of a finished run is saved once its rankings exist
   useEffect(() => {
     if (!gridSavePending.current || !gridShown || !gridRankings) return;
@@ -884,10 +921,25 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   useEffect(() => {
     gridViewRef.current =
       gridOpen && gridShown && gridRanking
-        ? { result: gridShown, indicator: gridIndicator, ranking: gridRanking, display: gridDisplay, steps: gridSteps }
+        ? {
+            result: gridShown,
+            indicator: gridIndicator,
+            ranking: gridRanking,
+            display: gridDisplay,
+            steps: gridSteps,
+            zones: gridZones?.zones ?? [],
+          }
         : null;
     viewRef.current?.applyViewGrid(gridViewRef.current);
-  }, [gridOpen, gridShown, gridRanking, gridIndicator, gridDisplay, gridSteps]);
+  }, [gridOpen, gridShown, gridRanking, gridIndicator, gridDisplay, gridSteps, gridZones]);
+  // Buildings fade only while the grid is on screen
+  useEffect(() => {
+    gridFadeRef.current = gridOpen && gridFade && gridShown !== null;
+    const view = viewRef.current;
+    if (!view || view.faded === gridFadeRef.current) return;
+    view.faded = gridFadeRef.current;
+    applyLayers(view, layersRef.current, categoriesRef.current);
+  }, [gridOpen, gridFade, gridShown]);
   const stopGrid = () => {
     setGridRun(null);
     setGridProgress(null);
@@ -1537,6 +1589,110 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       badgeParts.textures = [];
       badgeParts.materials = [];
     };
+    // Zones: a dark ribbon along each zone's outer edge and a name tag on its best cell. Under
+    // the bar chart a faint wall drops from the ribbon to the ground, tying the floating bars
+    // to the streets below. The ribbon ignores depth so it also shows through buildings.
+    const zoneRibbonMaterial = new THREE.MeshBasicMaterial({
+      color: ZONE_COLOR,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.92,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const zoneWallMaterial = new THREE.MeshBasicMaterial({
+      color: ZONE_COLOR,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.1,
+      depthWrite: false,
+    });
+    const tag = (text: string): THREE.Sprite => {
+      const height = 64;
+      const canvas = document.createElement('canvas');
+      const font = '700 34px system-ui, sans-serif';
+      const measure = canvas.getContext('2d');
+      if (measure) measure.font = font;
+      canvas.width = Math.ceil((measure?.measureText(text).width ?? text.length * 30) + 40);
+      canvas.height = height;
+      const context = canvas.getContext('2d');
+      if (context) {
+        context.fillStyle = ZONE_COLOR;
+        context.beginPath();
+        context.roundRect(2, 2, canvas.width - 4, height - 4, 14);
+        context.fill();
+        context.lineWidth = 3;
+        context.strokeStyle = '#ffffff';
+        context.stroke();
+        context.fillStyle = '#ffffff';
+        context.font = font;
+        context.textAlign = 'center';
+        context.textBaseline = 'middle';
+        context.fillText(text, canvas.width / 2, height / 2 + 2);
+      }
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      const material = new THREE.SpriteMaterial({ map: texture, sizeAttenuation: false, depthTest: false, depthWrite: false, fog: false });
+      badgeParts.textures.push(texture);
+      badgeParts.materials.push(material);
+      const sprite = new THREE.Sprite(material);
+      sprite.scale.set((0.03 * canvas.width) / height, 0.03, 1);
+      // Sits above its anchor, clear of a rank badge on the same cell
+      sprite.center.set(0.5, -0.9);
+      sprite.renderOrder = 21;
+      return sprite;
+    };
+    /** level: height of the bar chart's base, or null to lay the outlines on the ground */
+    const drawZones = (view: ViewGridView, level: number | null, anchor: (cell: ViewCell) => number) => {
+      if (view.zones.length === 0) return;
+      const cellSize = view.result.plan.cellSize;
+      const width = Math.max(cellSize * 0.12, 4);
+      const groundY = (x: number, z: number) => elevationAt(elevation, x, z) + VIEW_GRID_Y + 0.4;
+      const ribbon: number[] = [];
+      const wall: number[] = [];
+      const quad = (target: number[], a: number[], b: number[], c: number[], d: number[]) => target.push(...a, ...b, ...c, ...a, ...c, ...d);
+      for (const { zone } of view.zones) {
+        for (const [x1, z1, x2, z2] of zone.outline) {
+          // Short pieces, so an outline on the ground follows the slope
+          const pieces = level === null ? Math.max(1, Math.ceil(cellSize / 45)) : 1;
+          const alongX = z1 === z2;
+          for (let i = 0; i < pieces; i++) {
+            // Each piece runs half a ribbon width past the outline's ends, which closes the corners
+            const from = i === 0 ? -width / 2 / cellSize : i / pieces;
+            const to = i === pieces - 1 ? 1 + width / 2 / cellSize : (i + 1) / pieces;
+            const ax = x1 + (x2 - x1) * from;
+            const az = z1 + (z2 - z1) * from;
+            const bx = x1 + (x2 - x1) * to;
+            const bz = z1 + (z2 - z1) * to;
+            const ay = level ?? groundY(ax, az);
+            const by = level ?? groundY(bx, bz);
+            const ox = alongX ? 0 : width / 2;
+            const oz = alongX ? width / 2 : 0;
+            quad(ribbon, [ax - ox, ay, az - oz], [bx - ox, by, bz - oz], [bx + ox, by, bz + oz], [ax + ox, ay, az + oz]);
+          }
+          if (level !== null) {
+            quad(wall, [x1, elevationAt(elevation, x1, z1), z1], [x2, elevationAt(elevation, x2, z2), z2], [x2, level, z2], [x1, level, z1]);
+          }
+        }
+      }
+      const add = (positions: number[], material: THREE.Material, order: number) => {
+        if (positions.length === 0) return;
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.renderOrder = order;
+        viewGridGroup.add(mesh);
+      };
+      add(wall, zoneWallMaterial, 4);
+      add(ribbon, zoneRibbonMaterial, 7);
+      const unit = VIEW_INDICATORS.find((i) => i.key === view.indicator)?.unit ?? '';
+      for (const { zone, rank, name } of view.zones.slice(0, ZONE_LABELS)) {
+        const mean = zone.mean.toFixed(view.indicator === 'ridgeView' ? 1 : 0);
+        const sprite = tag(`${String.fromCharCode(64 + rank)}${name ? ` ${name}` : ''} · ${mean}${unit}`);
+        sprite.position.set(zone.peak.cx, anchor(zone.peak), zone.peak.cz);
+        viewGridGroup.add(sprite);
+      }
+    };
     const applyViewGrid = (view: ViewGridView | null) => {
       clearViewGrid();
       if (!view) return;
@@ -1603,6 +1759,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           geometry.setAttribute('position', new THREE.Float32BufferAttribute(drops, 3));
           viewGridGroup.add(new THREE.LineSegments(geometry, dropMaterial));
         }
+        drawZones(view, barBase, topOf);
         return;
       }
       // Tiles are split into smaller quads so they follow the ground, with a thin gap between cells
@@ -1659,6 +1816,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       };
       view.ranking.worst.forEach((cell, i) => mark(cell, i + 1, VIEW_WORST_COLOR));
       view.ranking.best.forEach((cell, i) => mark(cell, i + 1, VIEW_BEST_COLOR));
+      drawZones(view, null, (cell) => elevationAt(elevation, cell.cx, cell.cz) + VIEW_GRID_Y);
     };
     applyViewGrid(gridViewRef.current);
 
@@ -1670,6 +1828,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       setRoute,
       applySkyline,
       applyViewGrid,
+      faded: gridFadeRef.current,
       ground,
       relief,
       basement,
@@ -1983,6 +2142,13 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           stepChoices={BAR_STEPS}
           steps={gridSteps}
           onSteps={setGridSteps}
+          zoneShare={gridZoneShare}
+          zoneShares={ZONE_SHARES}
+          onZoneShare={setGridZoneShare}
+          zones={gridZones}
+          zoneLabels={ZONE_LABELS}
+          fade={gridFade}
+          onFade={setGridFade}
           progress={gridProgress}
           result={gridShown}
           rankings={gridRankings}
