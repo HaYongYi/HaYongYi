@@ -29,6 +29,7 @@ import { VIEWPOINTS, targetsInSector, type NamedViewpoint } from '@/lib/viewpoin
 import { lonLatToMeters } from '@/lib/geo';
 import {
   analyzeCell,
+  capHeights,
   cellAtWidth,
   barBlocks,
   barScale,
@@ -146,7 +147,9 @@ const VIEW_GRID_SLICE = 32;
 /** Distance (m) kept between the places listed as best or worst, so fine grids do not list neighbours. */
 const VIEW_GRID_PLACE_GAP = 300;
 /** Browser storage key of the last finished run. The suffix changes with the analysis method. */
-const VIEW_GRID_STORE = 'view-grid-result:v4';
+const VIEW_GRID_STORE = 'view-grid-result:v5';
+/** Height ceilings (m) on offer for scenario runs: about four, seven and ten storeys. */
+const VIEW_GRID_HEIGHT_CAPS = [12, 20, 30];
 /**
  * Edge margins (m) on offer. Nothing is modelled beyond the edge, so views from cells near
  * it look more open than they are; those cells are always left out of the ranking, and the
@@ -677,7 +680,9 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   // The three indicators side by side; opens by itself when a run finishes
   const [compareOpen, setCompareOpen] = useState(false);
   // A run in progress: set to start, cleared when it finishes or is stopped
-  const [gridRun, setGridRun] = useState<{ cellSize: number; eyeHeight: number } | null>(null);
+  const [gridRun, setGridRun] = useState<{ cellSize: number; eyeHeight: number; heightCap: number | null } | null>(null);
+  // Scenario: a ceiling on every building height for the next run; null uses the real heights
+  const [gridHeightCap, setGridHeightCap] = useState<number | null>(null);
   const [gridProgress, setGridProgress] = useState<ViewGridProgress | null>(null);
   const [gridResult, setGridResult] = useState<ViewGridResult | null>(null);
   const gridViewRef = useRef<ViewGridView | null>(null);
@@ -709,7 +714,13 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
         secondsLeft: done > 0 ? (((performance.now() - started) / done) * (total - done)) / 1000 : null,
       });
     const finish = (plan: GridPlan, cells: ViewCell[]) => {
-      const result = { plan, cells, eyeHeight: gridRun.eyeHeight, finishedAt: new Date().toISOString() };
+      const result = {
+        plan,
+        cells,
+        eyeHeight: gridRun.eyeHeight,
+        heightCap: gridRun.heightCap,
+        finishedAt: new Date().toISOString(),
+      };
       gridSavePending.current = gridAutoSaveRef.current;
       setGridResult(result);
       setCompareOpen(true);
@@ -727,13 +738,14 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     };
     const runHere = () => {
       const plan = planGrid(bounds, gridRun.cellSize, buildings);
+      const capped = capHeights(buildings, gridRun.heightCap);
       const total = plan.points.length;
       const cells: ViewCell[] = [];
       const slice = () => {
         if (stopped) return;
         const until = performance.now() + VIEW_GRID_SLICE;
         while (cells.length < total && performance.now() < until) {
-          cells.push(analyzeCell(plan, cells.length, buildings, elevation ?? null, gridRun.eyeHeight));
+          cells.push(analyzeCell(plan, cells.length, capped, elevation ?? null, gridRun.eyeHeight));
         }
         if (cells.length < total) {
           progress(cells.length, total);
@@ -761,6 +773,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
         bounds,
         cellSize: gridRun.cellSize,
         eyeHeight: gridRun.eyeHeight,
+        heightCap: gridRun.heightCap,
         // Only what the analysis reads, so the copy sent to the worker stays small
         buildings: buildings.map(({ id, x, z, width, depth, height, underground }) => ({
           id,
@@ -865,7 +878,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get('grid') !== 'run') return;
     setGridOpen(true);
-    setGridRun({ cellSize, eyeHeight });
+    setGridRun({ cellSize, eyeHeight, heightCap: null });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
@@ -1987,7 +2000,10 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           onCellSize={setGridCellSize}
           onEyeHeight={setEyeHeight}
           onIndicator={setGridIndicator}
-          onRun={() => setGridRun({ cellSize, eyeHeight })}
+          heightCap={gridHeightCap}
+          heightCaps={VIEW_GRID_HEIGHT_CAPS}
+          onHeightCap={setGridHeightCap}
+          onRun={() => setGridRun({ cellSize, eyeHeight, heightCap: gridHeightCap })}
           onStop={stopGrid}
           onCompare={() => setCompareOpen(true)}
           onPick={showCell}

@@ -17,6 +17,7 @@ import {
   placeLabel,
   shareUpTo,
   summarizeBlockers,
+  summarizeLoss,
   cellValue,
   type CellSetting,
   type ExcludeReason,
@@ -62,6 +63,8 @@ export interface ViewGridResult {
   cells: ViewCell[];
   /** Eye height (m) the cells were measured at */
   eyeHeight: number;
+  /** Ceiling (m) put on every building height for this run; null or absent for the real heights */
+  heightCap?: number | null;
   /** When the run finished, as an ISO timestamp */
   finishedAt: string;
 }
@@ -111,6 +114,10 @@ interface ViewGridPanelProps {
   /** Whether a finished run saves its CSV by itself */
   autoSave: boolean;
   onAutoSave: (on: boolean) => void;
+  /** Height ceiling (m) for the next run, null for the real heights, and the ceilings on offer */
+  heightCap: number | null;
+  heightCaps: number[];
+  onHeightCap: (cap: number | null) => void;
   onCellSize: (size: number) => void;
   onMargin: (margin: number) => void;
   onEyeHeight: (height: number) => void;
@@ -180,6 +187,7 @@ function toCsv(
     'z(m)',
     '눈높이(m)',
     '시야 폭(°)',
+    '높이 상한(m)',
     '최적 방향 능선 조망(°)',
     '최적 방향(°)',
     '방위',
@@ -194,7 +202,11 @@ function toCsv(
     '가까운 도로',
     '가까운 건물',
     // Every cone width side by side, for checking how much the results depend on it
-    ...VIEW_WIDTHS.flatMap((w) => [`능선 조망 시야 ${w}°(°)`, `최적 방향 시야 ${w}°(°)`]),
+    ...VIEW_WIDTHS.flatMap((w) => [
+      `능선 조망 시야 ${w}°(°)`,
+      `최적 방향 시야 ${w}°(°)`,
+      `잠재 능선 조망 시야 ${w}°(°)`,
+    ]),
     // What hides the ridge: counts are directions (1° each) among those that have a ridge
     ...BLOCKER_COLUMNS,
     ...VIEW_INDICATORS.map((i) => `순위: ${i.label}`),
@@ -216,6 +228,7 @@ function toCsv(
       ? [
           result.eyeHeight,
           viewWidth,
+          result.heightCap ?? '',
           cell.ridgeView.toFixed(2),
           cell.direction === null ? '' : cell.direction.toFixed(0),
           cell.direction === null ? '' : compassName(cell.direction),
@@ -231,7 +244,8 @@ function toCsv(
           setting?.landmark ?? '',
           ...VIEW_WIDTHS.flatMap((w) => {
             const at = cell.widths?.[w];
-            return at ? [at[0].toFixed(2), at[1] === null ? '' : at[1].toFixed(0)] : ['', ''];
+            if (!at) return ['', '', ''];
+            return [at[0].toFixed(2), at[1] === null ? '' : at[1].toFixed(0), at[3] === undefined ? '' : at[3].toFixed(2)];
           }),
           ...blockerValues(cell),
           ...ranks.map((rank) => rank.get(cell) ?? ''),
@@ -240,7 +254,8 @@ function toCsv(
       : [
           result.eyeHeight,
           viewWidth,
-          ...Array(13 + VIEW_WIDTHS.length * 2 + BLOCKER_COLUMNS.length).fill(''),
+          result.heightCap ?? '',
+          ...Array(13 + VIEW_WIDTHS.length * 3 + BLOCKER_COLUMNS.length).fill(''),
           ...ranks.map(() => ''),
           '건물로 덮임',
         ];
@@ -261,7 +276,9 @@ export function downloadGridCsv(
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `view-grid-${result.plan.cellSize}m-${result.finishedAt.slice(0, 10)}.csv`;
+  a.download = `view-grid-${result.plan.cellSize}m-eye${result.eyeHeight}${
+    result.heightCap ? `-cap${result.heightCap}` : ''
+  }-${result.finishedAt.slice(0, 10)}.csv`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -292,6 +309,9 @@ export default function ViewGridPanel({
   onViewWidth,
   autoSave,
   onAutoSave,
+  heightCap,
+  heightCaps,
+  onHeightCap,
   onCellSize,
   onMargin,
   onEyeHeight,
@@ -331,7 +351,10 @@ export default function ViewGridPanel({
   const openCount = reasons.filter((r) => r === 'open').length;
   // The buildings that hide the ridge, added up over the cells being compared
   const blockers = ranking ? summarizeBlockers(ranking.ranked) : null;
-  const stale = result !== null && (result.eyeHeight !== eyeHeight || result.plan.cellSize !== cellSize);
+  const loss = ranking ? summarizeLoss(ranking.ranked) : null;
+  const stale =
+    result !== null &&
+    (result.eyeHeight !== eyeHeight || result.plan.cellSize !== cellSize || (result.heightCap ?? null) !== heightCap);
 
   const row = (cell: ViewCell, i: number, kind: 'best' | 'worst') => (
     <li key={`${cell.col}-${cell.row}`}>
@@ -400,6 +423,25 @@ export default function ViewGridPanel({
         </div>
       </div>
 
+      <div className="view-grid-field">
+        <span>높이 상한</span>
+        <div className="view-grid-choices">
+          {[null, ...heightCaps].map((cap) => (
+            <button
+              key={String(cap)}
+              type="button"
+              className={cap === heightCap ? 'active' : undefined}
+              aria-pressed={cap === heightCap}
+              disabled={running}
+              onClick={() => onHeightCap(cap)}
+              title="모든 건물을 이 높이로 잘랐다고 가정하고 계산합니다"
+            >
+              {cap === null ? '실제' : `${cap} m`}
+            </button>
+          ))}
+        </div>
+      </div>
+
       <label className="view-grid-check">
         <input type="checkbox" checked={autoSave} onChange={(event) => onAutoSave(event.target.checked)} />
         끝나면 CSV 자동 저장
@@ -431,7 +473,8 @@ export default function ViewGridPanel({
         <>
           {stale && !running && (
             <p className="view-grid-note warn">
-              아래 결과는 {result.plan.cellSize} m 격자 · 눈높이 {result.eyeHeight} m 기준입니다. 바꾼 설정으로 보려면 다시
+              아래 결과는 {result.plan.cellSize} m 격자 · 눈높이 {result.eyeHeight} m
+              {result.heightCap ? ` · 높이 상한 ${result.heightCap} m` : ' · 실제 높이'} 기준입니다. 바꾼 설정으로 보려면 다시
               분석하세요.
             </p>
           )}
@@ -607,6 +650,25 @@ export default function ViewGridPanel({
                   <ol className="view-grid-list">{ranking.worst.map((cell, i) => row(cell, i, 'worst'))}</ol>
                 </>
               )}
+            </>
+          )}
+          {loss && (
+            <>
+              <h3>잠재 조망과 손실</h3>
+              <ul className="view-grid-facts">
+                <li>
+                  건물이 없다면 평균 <b>{loss.potential.toFixed(2)}°</b>, 실제로는 평균 <b>{loss.actual.toFixed(2)}°</b>.
+                </li>
+                <li>
+                  남은 조망은 <b>{percent(loss.retained)}</b>, 잃은 조망은 <b>{percent(1 - loss.retained)}</b>.
+                </li>
+              </ul>
+              <p className="view-grid-note">
+                잠재 조망은 같은 지점에서 건물을 모두 지웠을 때의 능선 조망입니다(시야 {viewWidth}°).
+                {result.heightCap
+                  ? ` 이 결과는 모든 건물을 ${result.heightCap} m로 잘랐다고 가정한 것입니다.`
+                  : ' 높이 상한을 바꿔 돌리면 그 가정에서 얼마나 돌아오는지 볼 수 있습니다.'}
+              </p>
             </>
           )}
           {blockers && blockers.blocked > 0 && (

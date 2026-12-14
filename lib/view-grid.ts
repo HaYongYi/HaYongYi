@@ -1,7 +1,7 @@
 import { elevationAt, type ElevationGrid } from './elevation';
 import { analyzeSkyline, type SkylineResult } from './skyline';
 import type { Building, Road } from './types';
-import { VIEW_WIDTH, VIEW_WIDTHS, bestSector, sectorSpan } from './view-sector';
+import { VIEW_WIDTH, VIEW_WIDTHS, bestSector, ridgePotential, sectorSpan } from './view-sector';
 import { targetsInSector } from './viewpoints';
 
 /**
@@ -78,11 +78,14 @@ export interface ViewCell {
   preservation: number;
   /** Buildings that rise above the terrain line anywhere around the point */
   intrudingCount: number;
+  /** The ridge view this point would have with no buildings (deg); absent in older results */
+  potential?: number;
   /**
    * The directional measures for every cone width on offer, as [ridgeView, direction,
-   * preservation]. The fields above hold the default width; cellAtWidth swaps another in.
+   * preservation, potential]. The fields above hold the default width; cellAtWidth swaps
+   * another in.
    */
-  widths?: Record<number, [number, number | null, number]>;
+  widths?: Record<number, [number, number | null, number, number?]>;
   /** What hides the ridge around this point; absent in results from before this was recorded */
   blockers?: CellBlockers;
 }
@@ -153,6 +156,37 @@ function blockersOf(result: SkylineResult): CellBlockers {
     byDistance,
     byHeight,
   };
+}
+
+/** How much of the ridge view a set of cells keeps, against what they would see with no buildings. */
+export interface ViewLoss {
+  /** Cells that carry a potential view */
+  cells: number;
+  /** Mean potential and mean actual ridge view (deg) */
+  potential: number;
+  actual: number;
+  /** Sum of actual over sum of potential: the share of the view that is left */
+  retained: number;
+}
+
+export function summarizeLoss(cells: ViewCell[]): ViewLoss | null {
+  let n = 0;
+  let potential = 0;
+  let actual = 0;
+  for (const cell of cells) {
+    if (cell.potential === undefined || !cell.point) continue;
+    n++;
+    potential += cell.potential;
+    actual += cell.ridgeView;
+  }
+  if (n === 0) return null;
+  return { cells: n, potential: potential / n, actual: actual / n, retained: potential > 0 ? actual / potential : 0 };
+}
+
+/** Building heights with a ceiling applied, for the "what if nothing were taller than this" runs. */
+export function capHeights<T extends { height: number }>(buildings: T[], cap: number | null): T[] {
+  if (cap === null) return buildings;
+  return buildings.map((b) => (b.height > cap ? { ...b, height: cap } : b));
 }
 
 /** The hiding buildings of many cells added up, with the shares a reader would quote. */
@@ -226,12 +260,13 @@ export function shareUpTo(counts: number[], edges: number[], limit: number): num
 export function cellAtWidth(cell: ViewCell, width: number): ViewCell {
   const at = cell.widths?.[width];
   if (!at || !cell.point) return cell;
-  const [ridgeView, direction, preservation] = at;
+  const [ridgeView, direction, preservation, potential] = at;
   return {
     ...cell,
     ridgeView,
     direction,
     preservation,
+    potential: potential ?? cell.potential,
     targets: direction === null ? [] : targetsInSector(cell.point, sectorSpan(direction, width)),
   };
 }
@@ -340,10 +375,12 @@ export function analyzeCell(
   cell.widths = {};
   for (const width of VIEW_WIDTHS) {
     const sector = bestSector(result, width);
+    const potential = ridgePotential(result, width);
     cell.widths[width] = sector
-      ? [sector.visibleRidge / sector.binCount, sector.center, sector.preservation]
-      : [0, null, 0];
+      ? [sector.visibleRidge / sector.binCount, sector.center, sector.preservation, potential]
+      : [0, null, 0, potential];
   }
+  cell.potential = cell.widths[VIEW_WIDTH][3];
   const best = bestSector(result, VIEW_WIDTH);
   cell.blockers = blockersOf(result);
   cell.skyOpenness = result.metrics.skyOpenness;

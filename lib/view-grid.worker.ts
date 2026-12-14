@@ -1,6 +1,6 @@
 import type { ElevationGrid } from './elevation';
 import type { Building } from './types';
-import { analyzeCell, planGrid, type GridBounds, type GridPlan, type ViewCell } from './view-grid';
+import { analyzeCell, capHeights, planGrid, type GridBounds, type GridPlan, type ViewCell } from './view-grid';
 
 /**
  * Runs the view grid off the main thread, so the page stays responsive and the run keeps
@@ -14,6 +14,8 @@ export interface GridRequest {
   bounds: GridBounds;
   cellSize: number;
   eyeHeight: number;
+  /** Ceiling (m) applied to every building height for this run; null for the real heights */
+  heightCap: number | null;
   buildings: GridBuilding[];
   grid: ElevationGrid | null;
 }
@@ -28,7 +30,7 @@ const REPORT_EVERY = 200;
 addEventListener('message', (event: MessageEvent<GridRequest>) => {
   const { bounds, cellSize, eyeHeight, grid } = event.data;
   // The analysis only reads the fields sent over
-  const buildings = event.data.buildings as Building[];
+  const buildings = capHeights(event.data.buildings as Building[], event.data.heightCap);
   const plan = planGrid(bounds, cellSize, buildings);
   const total = plan.points.length;
   const cells: ViewCell[] = [];

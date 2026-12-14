@@ -137,6 +137,25 @@ export function bestSector(result: SkylineResult, width = VIEW_WIDTH): ViewSecto
   return sectors[(start + bestStart + Math.floor((bestLength - 1) / 2)) % AZIMUTH_BINS];
 }
 
+/**
+ * The ridge view a point would have with no buildings at all: the cone holding the most
+ * ridge, as the mean ridge angle over the cone (deg). Comparable with the ridge view of the
+ * best cone, which counts only the directions buildings leave clear.
+ */
+export function ridgePotential(result: SkylineResult, width = VIEW_WIDTH): number {
+  const { binCount } = sectorSpan(0, width);
+  const ridge = result.bins.map((bin) => (bin.ridge ? bin.terrain : 0));
+  let sum = 0;
+  for (let k = 0; k < binCount; k++) sum += ridge[k];
+  let best = sum;
+  // Slide the cone one bin at a time around the circle
+  for (let first = 1; first < AZIMUTH_BINS; first++) {
+    sum += ridge[(first + binCount - 1) % AZIMUTH_BINS] - ridge[first - 1];
+    if (sum > best) best = sum;
+  }
+  return best / binCount;
+}
+
 export interface HeightLimit {
   /** Height (m above the building's own ground) at which its top meets the sight line to the ridge */
   allowed: number;

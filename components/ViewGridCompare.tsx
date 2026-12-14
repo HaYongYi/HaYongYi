@@ -153,7 +153,9 @@ export default function ViewGridCompare({
         if (!blob) return;
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
-        a.download = `view-grid-${plan.cellSize}m-${result.finishedAt.slice(0, 10)}.png`;
+        a.download = `view-grid-${plan.cellSize}m-eye${result.eyeHeight}${
+          result.heightCap ? `-cap${result.heightCap}` : ''
+        }-${result.finishedAt.slice(0, 10)}.png`;
         a.click();
         URL.revokeObjectURL(a.href);
       }, 'image/png');
@@ -337,7 +339,8 @@ export default function ViewGridCompare({
             조망 격자 분석: 지표별 좋은 곳과 나쁜 곳
           </text>
           <text x={GAP} y={70} fontSize={13} fill={MUTED}>
-            격자 {plan.cellSize} m · 눈높이 {result.eyeHeight} m · 시야 {viewWidth}° · 가장자리 {margin} m 제외
+            격자 {plan.cellSize} m · 눈높이 {result.eyeHeight} m
+            {result.heightCap ? ` · 높이 상한 ${result.heightCap} m 가정` : ''} · 시야 {viewWidth}° · 가장자리 {margin} m 제외
             {scope.maxRelief !== null && ` · 반경 ${FLAT_RADIUS} m 기복 ${scope.maxRelief} m 이하`}
             {scope.builtOnly &&
               ` · 시가지만(반경 ${BUILT_RADIUS} m 건폐율 ${Math.round(BUILT_MIN_COVERAGE * 100)}% 이상, 또는 평지의 도로 ${ROAD_NEAR} m 이내)`}{' '}
