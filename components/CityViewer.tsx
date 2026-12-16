@@ -173,7 +173,7 @@ interface ViewGridView {
   display: ViewGridDisplay;
   /** Number of steps a bar is cut into */
   steps: number;
-  /** Zones to outline, each with the name shown on its label; empty when zones are off */
+  /** Zones to highlight, each with the name shown on its label; empty when zones are off */
   zones: NamedZone[];
 }
 /** A zone with its rank (1 = largest total value) and the place it is named after. */
@@ -182,8 +182,10 @@ export interface NamedZone {
   rank: number;
   name: string;
 }
-/** Zones beyond this many are outlined but carry no label, so the map does not fill with text. */
+/** Only this many zones are drawn, the ones with the largest total value, so each stays readable. */
 const ZONE_LABELS = 8;
+/** While zones are shown, cells outside them fade to this opacity so the zones stand out. */
+const ZONE_REST_OPACITY = 0.1;
 const ZONE_COLOR = '#111827';
 /** Shade of each box face (+x, −x, top, bottom, +z, −z), so unlit bars still read as solids. */
 const BAR_FACE_SHADE = [0.8, 0.8, 1, 0.5, 0.64, 0.64];
@@ -902,7 +904,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       const name = setting?.landmark || setting?.roadName || (zone.peak.targets[0] ? `${zone.peak.targets[0]} 쪽` : '');
       return { zone, rank: i + 1, name };
     });
-    return { threshold: found.threshold, zones };
+    return { threshold: found.threshold, zones: zones.slice(0, ZONE_LABELS), total: zones.length };
   }, [gridShown, gridRanking, gridIndicator, gridZoneShare, gridSettings]);
   // The CSV of a finished run is saved once its rankings exist
   useEffect(() => {
@@ -1514,6 +1516,13 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       depthWrite: false,
       side: THREE.DoubleSide,
     });
+    const viewGridRestMaterial = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: ZONE_REST_OPACITY * 2,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
     const badgeParts: { textures: THREE.Texture[]; materials: THREE.SpriteMaterial[] } = { textures: [], materials: [] };
     const badge = (label: string, fill: string): THREE.Sprite => {
       const size = 96;
@@ -1571,18 +1580,23 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       opacity: BAR_OPACITY,
       depthWrite: false,
     });
+    // Cells outside the zones, while zones are shown
+    const barRestMaterial = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: ZONE_REST_OPACITY,
+      depthWrite: false,
+    });
     const dropMaterial = new THREE.LineBasicMaterial({ color: '#1c2430', transparent: true, opacity: 0.55 });
     // The bars on screen and the cell behind each, so a click on a bar finds its cell
-    let bars: THREE.InstancedMesh | null = null;
-    let barCells: ViewCell[] = [];
+    let bars: THREE.InstancedMesh[] = [];
     const clearViewGrid = () => {
       for (const child of viewGridGroup.children) {
         // The bar chart shares one box geometry, which outlives a redraw
         if (child instanceof THREE.InstancedMesh) child.dispose();
         else if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments) child.geometry.dispose();
       }
-      bars = null;
-      barCells = [];
+      bars = [];
       viewGridGroup.clear();
       for (const texture of badgeParts.textures) texture.dispose();
       for (const material of badgeParts.materials) material.dispose();
@@ -1604,7 +1618,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       color: ZONE_COLOR,
       side: THREE.DoubleSide,
       transparent: true,
-      opacity: 0.1,
+      opacity: 0.16,
       depthWrite: false,
     });
     const tag = (text: string): THREE.Sprite => {
@@ -1636,7 +1650,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       badgeParts.textures.push(texture);
       badgeParts.materials.push(material);
       const sprite = new THREE.Sprite(material);
-      sprite.scale.set((0.03 * canvas.width) / height, 0.03, 1);
+      sprite.scale.set((0.036 * canvas.width) / height, 0.036, 1);
       // Sits above its anchor, clear of a rank badge on the same cell
       sprite.center.set(0.5, -0.9);
       sprite.renderOrder = 21;
@@ -1646,7 +1660,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
     const drawZones = (view: ViewGridView, level: number | null, anchor: (cell: ViewCell) => number) => {
       if (view.zones.length === 0) return;
       const cellSize = view.result.plan.cellSize;
-      const width = Math.max(cellSize * 0.12, 4);
+      const width = Math.max(cellSize * 0.2, 6);
       const groundY = (x: number, z: number) => elevationAt(elevation, x, z) + VIEW_GRID_Y + 0.4;
       const ribbon: number[] = [];
       const wall: number[] = [];
@@ -1686,7 +1700,7 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       add(wall, zoneWallMaterial, 4);
       add(ribbon, zoneRibbonMaterial, 7);
       const unit = VIEW_INDICATORS.find((i) => i.key === view.indicator)?.unit ?? '';
-      for (const { zone, rank, name } of view.zones.slice(0, ZONE_LABELS)) {
+      for (const { zone, rank, name } of view.zones) {
         const mean = zone.mean.toFixed(view.indicator === 'ridgeView' ? 1 : 0);
         const sprite = tag(`${String.fromCharCode(64 + rank)}${name ? ` ${name}` : ''} · ${mean}${unit}`);
         sprite.position.set(zone.peak.cx, anchor(zone.peak), zone.peak.cz);
@@ -1701,6 +1715,8 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       const ramp = VIEW_RAMP.map((hex) => new THREE.Color(hex));
       const empty = new THREE.Color(VIEW_EMPTY_COLOR);
       const color = new THREE.Color();
+      // With zones shown, their cells are drawn in full and every other cell faintly
+      const zoned = new Set<ViewCell>(view.zones.flatMap(({ zone }) => zone.cells));
       if (view.display === 'bars') {
         const shown = cells.filter((cell) => cell.point && !view.ranking.excluded.has(cell));
         const scale = barScale(view.indicator, max, view.steps);
@@ -1710,37 +1726,46 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
         const block = unit * BAR_BLOCK_FILL;
         const blocksOf = (cell: ViewCell) => barBlocks(cellValue(cell, view.indicator), scale);
         const topOf = (cell: ViewCell) => barBase + plate + blocksOf(cell) * unit;
-        const total = shown.reduce((sum, cell) => sum + 1 + blocksOf(cell), 0);
-        const mesh = new THREE.InstancedMesh(barGeometry, barMaterial, Math.max(total, 1));
-        mesh.count = total;
         const matrix = new THREE.Matrix4();
         const side = plan.cellSize * BAR_FILL;
-        const owners: ViewCell[] = [];
-        for (const cell of shown) {
-          const value = cellValue(cell, view.indicator);
-          if (value === null) {
-            color.copy(empty);
-          } else {
-            const t = max > min ? ((value - min) / (max - min)) * (ramp.length - 1) : ramp.length - 1;
-            const k = Math.min(Math.floor(t), ramp.length - 2);
-            color.copy(ramp[k]).lerp(ramp[k + 1], t - k);
+        const fill = (list: ViewCell[], material: THREE.Material, order: number) => {
+          if (list.length === 0) return;
+          const total = list.reduce((sum, cell) => sum + 1 + blocksOf(cell), 0);
+          const mesh = new THREE.InstancedMesh(barGeometry, material, total);
+          const owners: ViewCell[] = [];
+          for (const cell of list) {
+            const value = cellValue(cell, view.indicator);
+            if (value === null) {
+              color.copy(empty);
+            } else {
+              const t = max > min ? ((value - min) / (max - min)) * (ramp.length - 1) : ramp.length - 1;
+              const k = Math.min(Math.floor(t), ramp.length - 2);
+              color.copy(ramp[k]).lerp(ramp[k + 1], t - k);
+            }
+            const place = (y: number, height: number) => {
+              matrix.makeScale(side, height, side).setPosition(cell.cx, y, cell.cz);
+              mesh.setMatrixAt(owners.length, matrix);
+              mesh.setColorAt(owners.length, color);
+              owners.push(cell);
+            };
+            place(barBase, plate);
+            for (let level = 0; level < blocksOf(cell); level++) place(barBase + plate + level * unit + (unit - block), block);
           }
-          const place = (y: number, height: number) => {
-            matrix.makeScale(side, height, side).setPosition(cell.cx, y, cell.cz);
-            mesh.setMatrixAt(owners.length, matrix);
-            mesh.setColorAt(owners.length, color);
-            owners.push(cell);
-          };
-          place(barBase, plate);
-          for (let level = 0; level < blocksOf(cell); level++) place(barBase + plate + level * unit + (unit - block), block);
+          mesh.instanceMatrix.needsUpdate = true;
+          if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+          mesh.computeBoundingSphere();
+          mesh.renderOrder = order;
+          // The cell behind each box, so a click on a bar finds its cell
+          mesh.userData.cells = owners;
+          viewGridGroup.add(mesh);
+          bars.push(mesh);
+        };
+        if (zoned.size === 0) {
+          fill(shown, barMaterial, 6);
+        } else {
+          fill(shown.filter((cell) => !zoned.has(cell)), barRestMaterial, 5);
+          fill(shown.filter((cell) => zoned.has(cell)), barMaterial, 6);
         }
-        mesh.instanceMatrix.needsUpdate = true;
-        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-        mesh.computeBoundingSphere();
-        mesh.renderOrder = 6;
-        viewGridGroup.add(mesh);
-        bars = mesh;
-        barCells = owners;
 
         // Numbered badges sit on their bars, each tied to its place on the ground by a drop line
         const drops: number[] = [];
@@ -1766,46 +1791,55 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
       const parts = Math.min(8, Math.max(1, Math.ceil(plan.cellSize / 45)));
       const inset = Math.min(2, plan.cellSize * 0.03);
       const side = plan.cellSize - 2 * inset;
-      const positions: number[] = [];
-      const colors: number[] = [];
-      const indices: number[] = [];
-      for (const cell of cells) {
-        if (!cell.point || view.ranking.excluded.has(cell)) continue;
-        const value = cellValue(cell, view.indicator);
-        if (value === null) {
-          color.copy(empty);
-        } else {
-          const t = max > min ? ((value - min) / (max - min)) * (ramp.length - 1) : ramp.length - 1;
-          const i = Math.min(Math.floor(t), ramp.length - 2);
-          color.copy(ramp[i]).lerp(ramp[i + 1], t - i);
-        }
-        const x0 = cell.cx - plan.cellSize / 2 + inset;
-        const z0 = cell.cz - plan.cellSize / 2 + inset;
-        const base = positions.length / 3;
-        for (let r = 0; r <= parts; r++) {
-          for (let c = 0; c <= parts; c++) {
-            const x = x0 + (side * c) / parts;
-            const z = z0 + (side * r) / parts;
-            positions.push(x, elevationAt(elevation, x, z) + VIEW_GRID_Y, z);
-            colors.push(color.r, color.g, color.b);
+      const lay = (list: ViewCell[], material: THREE.Material, order: number) => {
+        if (list.length === 0) return;
+        const positions: number[] = [];
+        const colors: number[] = [];
+        const indices: number[] = [];
+        for (const cell of list) {
+          const value = cellValue(cell, view.indicator);
+          if (value === null) {
+            color.copy(empty);
+          } else {
+            const t = max > min ? ((value - min) / (max - min)) * (ramp.length - 1) : ramp.length - 1;
+            const i = Math.min(Math.floor(t), ramp.length - 2);
+            color.copy(ramp[i]).lerp(ramp[i + 1], t - i);
+          }
+          const x0 = cell.cx - plan.cellSize / 2 + inset;
+          const z0 = cell.cz - plan.cellSize / 2 + inset;
+          const base = positions.length / 3;
+          for (let r = 0; r <= parts; r++) {
+            for (let c = 0; c <= parts; c++) {
+              const x = x0 + (side * c) / parts;
+              const z = z0 + (side * r) / parts;
+              positions.push(x, elevationAt(elevation, x, z) + VIEW_GRID_Y, z);
+              colors.push(color.r, color.g, color.b);
+            }
+          }
+          for (let r = 0; r < parts; r++) {
+            for (let c = 0; c < parts; c++) {
+              const a = base + r * (parts + 1) + c;
+              const b = a + 1;
+              const d = a + parts + 1;
+              indices.push(a, d, b, b, d, d + 1);
+            }
           }
         }
-        for (let r = 0; r < parts; r++) {
-          for (let c = 0; c < parts; c++) {
-            const a = base + r * (parts + 1) + c;
-            const b = a + 1;
-            const d = a + parts + 1;
-            indices.push(a, d, b, b, d, d + 1);
-          }
-        }
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+        geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+        geometry.setIndex(indices);
+        const tiles = new THREE.Mesh(geometry, material);
+        tiles.renderOrder = order;
+        viewGridGroup.add(tiles);
+      };
+      const tiled = cells.filter((cell) => cell.point && !view.ranking.excluded.has(cell));
+      if (zoned.size === 0) {
+        lay(tiled, viewGridMaterial, 5);
+      } else {
+        lay(tiled.filter((cell) => !zoned.has(cell)), viewGridRestMaterial, 4);
+        lay(tiled.filter((cell) => zoned.has(cell)), viewGridMaterial, 5);
       }
-      const geometry = new THREE.BufferGeometry();
-      geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-      geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-      geometry.setIndex(indices);
-      const tiles = new THREE.Mesh(geometry, viewGridMaterial);
-      tiles.renderOrder = 5;
-      viewGridGroup.add(tiles);
 
       const mark = (cell: ViewCell, rank: number, fill: string) => {
         if (!cell.point) return;
@@ -1927,13 +1961,13 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
         return;
       }
       // A click on a bar of the view grid opens the skyline of that cell
-      if (bars) {
+      if (bars.length > 0) {
         const rect = renderer.domElement.getBoundingClientRect();
         pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
         pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
         raycaster.setFromCamera(pointer, camera);
-        const bar = raycaster.intersectObject(bars, false)[0];
-        const cell = bar?.instanceId !== undefined ? barCells[bar.instanceId] : undefined;
+        const bar = raycaster.intersectObjects(bars, false)[0];
+        const cell = bar?.instanceId !== undefined ? (bar.object.userData.cells as ViewCell[])[bar.instanceId] : undefined;
         if (cell) {
           showCellRef.current(cell);
           return;
@@ -2146,7 +2180,6 @@ export default function CityViewer({ buildings, roads = [], congestion = [] }: C
           zoneShares={ZONE_SHARES}
           onZoneShare={setGridZoneShare}
           zones={gridZones}
-          zoneLabels={ZONE_LABELS}
           fade={gridFade}
           onFade={setGridFade}
           progress={gridProgress}
