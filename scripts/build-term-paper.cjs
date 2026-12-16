@@ -106,7 +106,8 @@ function table(rows) {
       width: { size: widths[k], type: WidthType.DXA },
       shading: isHeader ? { type: ShadingType.CLEAR, fill: 'E9EDF2', color: 'auto' } : undefined,
       margins: { top: 40, bottom: 40, left: 80, right: 80 },
-      children: [new Paragraph({ children: runs(c, { size: n >= 8 ? 16 : 18, bold: isHeader || undefined }), spacing: { after: 0 } })],
+      // A short table stays on one page with its caption
+      children: [new Paragraph({ keepNext: body.length <= 6, children: runs(c, { size: n >= 8 ? 16 : 18, bold: isHeader || undefined }), spacing: { after: 0 } })],
     })),
   });
   children.push(new Table({ columnWidths: widths, width: { size: TEXT_W, type: WidthType.DXA }, rows: [mk(header, true), ...body.map((r) => mk(r, false))] }));

@@ -90,7 +90,7 @@ Karimimoshaver & Derakhshan (2026, *City and Environment Interactions* 30, 10038
 
 ## 함께 참고할 최근 문헌 (논문 1의 참고문헌 중 4년 이내)
 
-- Fan Z., Fujiwara K., Liu Z., Zhang F., Biljecki F. (2025). Image-based Visibility Analysis Replacing Line-of-Sight Simulation: An Urban Landmark Perspective. *Buildings*.
+- Fan Z., Fujiwara K., Liu P., Zhang F., Biljecki F. (2025). Image-based Visibility Analysis Replacing Line-of-Sight Simulation: An Urban Landmark Perspective. arXiv:2505.11809.
 - Kaya Y. (2024). Automated Estimation of Building Heights with ICESat-2 and GEDI LiDAR Altimeter and Building Footprints: NYC and LA. *Buildings* 14(11), 3571.
 - Yang L., Yang X., Li S. (2024). A new quantitative evaluation method of urban skyline based on object-based analysis and constitution theory. *Environ. Res. Public Health*.
 - Zhang L., Zhang M., Yuan M., Guo Y. (2024). Regional evolution of the Hefei skyline based on exploratory factor analysis and semantic segmentation. *Buildings* 14, 1238.
