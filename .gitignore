@@ -1,0 +1,28 @@
+# dependencies
+node_modules/
+
+# next.js
+.next/
+out/
+next-env.d.ts
+
+# env
+.env
+.env*.local
+.env.import
+
+# vercel
+.vercel
+
+# misc
+*.tsbuildinfo
+.DS_Store
+npm-debug.log*
+
+# course report and term paper: kept on the local machine only
+docs/report.*
+docs/term-paper.*
+docs/term-paper-figures/
+docs/figures/
+scripts/build-report.cjs
+scripts/build-term-paper.cjs
